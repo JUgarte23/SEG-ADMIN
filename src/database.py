@@ -1,23 +1,29 @@
+import json
 import sqlite3
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
+from src.mineduc import MALLAS_MINEDUC
+
 DB_PATH = Path(__file__).resolve().parent.parent / "seg_admin.db"
 
 DIAS_SEMANA = ["Lunes", "Martes", "Miércoles", "Jueves", "Viernes"]
-BLOQUES_POR_DIA_DEFAULT = 8
-BLOQUES_MANANA_DEFAULT = 4  # Bloques 1 al 4 se consideran mañana
 
-HORARIOS_BLOQUES = {
-    1: "08:00 - 08:45",
-    2: "08:45 - 09:30",
-    3: "09:45 - 10:30",
-    4: "10:30 - 11:15",
-    5: "11:30 - 12:15",
-    6: "12:15 - 13:00",
-    7: "14:00 - 14:45",
-    8: "14:45 - 15:30",
-}
+# Jornada escolar JEC típica en Chile (8 bloques de 45 min + 2 recreos + almuerzo)
+JORNADA_DEFAULT = [
+    # (orden, tipo, numero_bloque, etiqueta, hora_inicio, hora_fin, es_manana)
+    (1, "clase", 1, "Bloque 1", "08:00", "08:45", 1),
+    (2, "clase", 2, "Bloque 2", "08:45", "09:30", 1),
+    (3, "recreo", None, "Recreo 1 (20 min)", "09:30", "09:50", 1),
+    (4, "clase", 3, "Bloque 3", "09:50", "10:35", 1),
+    (5, "clase", 4, "Bloque 4", "10:35", "11:20", 1),
+    (6, "recreo", None, "Recreo 2 (15 min)", "11:20", "11:35", 1),
+    (7, "clase", 5, "Bloque 5", "11:35", "12:20", 1),
+    (8, "clase", 6, "Bloque 6", "12:20", "13:05", 1),
+    (9, "almuerzo", None, "Almuerzo (45 min)", "13:05", "13:50", 0),
+    (10, "clase", 7, "Bloque 7", "13:50", "14:35", 0),
+    (11, "clase", 8, "Bloque 8", "14:35", "15:20", 0),
+]
 
 
 def get_connection() -> sqlite3.Connection:
@@ -27,13 +33,40 @@ def get_connection() -> sqlite3.Connection:
     return conn
 
 
+def _migrar_columnas_faltantes(conn: sqlite3.Connection) -> None:
+    """Agrega columnas nuevas sin romper bases SQLite creadas en versiones anteriores."""
+    cols_prof = {r["name"] for r in conn.execute("PRAGMA table_info(profesores)")}
+    if "horas_contrato" not in cols_prof:
+        conn.execute("ALTER TABLE profesores ADD COLUMN horas_contrato INTEGER NOT NULL DEFAULT 44")
+    if "horas_en_sala" not in cols_prof:
+        conn.execute("ALTER TABLE profesores ADD COLUMN horas_en_sala INTEGER NOT NULL DEFAULT 30")
+    if "horas_no_lectivas" not in cols_prof:
+        conn.execute("ALTER TABLE profesores ADD COLUMN horas_no_lectivas INTEGER NOT NULL DEFAULT 14")
+
+    cols_cursos = {r["name"] for r in conn.execute("PRAGMA table_info(cursos)")}
+    if "nivel_mineduc" not in cols_cursos:
+        conn.execute("ALTER TABLE cursos ADD COLUMN nivel_mineduc TEXT NOT NULL DEFAULT ''")
+
+
 def init_db() -> None:
     with get_connection() as conn:
         conn.executescript(
             """
+            CREATE TABLE IF NOT EXISTS jornada_bloques (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                orden INTEGER NOT NULL,
+                tipo TEXT NOT NULL CHECK(tipo IN ('clase', 'recreo', 'almuerzo')),
+                numero_bloque INTEGER,
+                etiqueta TEXT NOT NULL,
+                hora_inicio TEXT NOT NULL,
+                hora_fin TEXT NOT NULL,
+                es_manana INTEGER NOT NULL DEFAULT 1
+            );
+
             CREATE TABLE IF NOT EXISTS cursos (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
-                nombre TEXT NOT NULL UNIQUE
+                nombre TEXT NOT NULL UNIQUE,
+                nivel_mineduc TEXT NOT NULL DEFAULT ''
             );
 
             CREATE TABLE IF NOT EXISTS asignaturas (
@@ -47,6 +80,9 @@ def init_db() -> None:
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 nombre TEXT NOT NULL UNIQUE,
                 especialidades TEXT NOT NULL DEFAULT '',
+                horas_contrato INTEGER NOT NULL DEFAULT 44,
+                horas_en_sala INTEGER NOT NULL DEFAULT 30,
+                horas_no_lectivas INTEGER NOT NULL DEFAULT 14,
                 max_horas_dia INTEGER NOT NULL DEFAULT 6
             );
 
@@ -69,6 +105,18 @@ def init_db() -> None:
                 FOREIGN KEY (curso_id) REFERENCES cursos(id) ON DELETE CASCADE,
                 FOREIGN KEY (asignatura_id) REFERENCES asignaturas(id) ON DELETE CASCADE,
                 FOREIGN KEY (profesor_id) REFERENCES profesores(id) ON DELETE CASCADE
+            );
+
+            CREATE TABLE IF NOT EXISTS reglas_personalizadas (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                texto_original TEXT NOT NULL,
+                explicacion TEXT NOT NULL,
+                tipo_regla TEXT NOT NULL,
+                parametros_json TEXT NOT NULL,
+                es_dura INTEGER NOT NULL DEFAULT 1,
+                peso INTEGER NOT NULL DEFAULT 15,
+                activa INTEGER NOT NULL DEFAULT 1,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
             );
 
             CREATE TABLE IF NOT EXISTS horarios (
@@ -101,6 +149,18 @@ def init_db() -> None:
             );
             """
         )
+        _migrar_columnas_faltantes(conn)
+
+        cnt_j = conn.execute("SELECT COUNT(*) FROM jornada_bloques").fetchone()[0]
+        if cnt_j == 0:
+            for row in JORNADA_DEFAULT:
+                conn.execute(
+                    """
+                    INSERT INTO jornada_bloques (orden, tipo, numero_bloque, etiqueta, hora_inicio, hora_fin, es_manana)
+                    VALUES (?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    row,
+                )
 
 
 def db_esta_vacia() -> bool:
@@ -115,104 +175,139 @@ def limpiar_todo() -> None:
             """
             DELETE FROM reemplazos;
             DELETE FROM horarios;
+            DELETE FROM reglas_personalizadas;
             DELETE FROM carga_academica;
             DELETE FROM indisponibilidad_profesor;
             DELETE FROM profesores;
             DELETE FROM asignaturas;
             DELETE FROM cursos;
+            DELETE FROM jornada_bloques;
             """
         )
+        for row in JORNADA_DEFAULT:
+            conn.execute(
+                """
+                INSERT INTO jornada_bloques (orden, tipo, numero_bloque, etiqueta, hora_inicio, hora_fin, es_manana)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                row,
+            )
 
 
 def cargar_datos_ejemplo() -> None:
-    """Carga un colegio de ejemplo (4 cursos, 9 profesores, 8 asignaturas) para probar de inmediato."""
+    """Carga un colegio de ejemplo con asignaturas oficiales MINEDUC, jornada JEC con recreos y horas lectivas/no lectivas."""
     limpiar_todo()
     with get_connection() as conn:
-        cursos = ["1° Medio A", "1° Medio B", "2° Medio A", "2° Medio B"]
-        for c in cursos:
-            conn.execute("INSERT INTO cursos (nombre) VALUES (?)", (c,))
-
-        asignaturas = [
-            ("Matemática", 1, 1),
-            ("Lenguaje", 1, 1),
-            ("Ciencias Naturales", 1, 1),
-            ("Historia", 0, 1),
-            ("Inglés", 1, 0),
-            ("Educación Física", 0, 1),
-            ("Artes Visuales", 0, 1),
-            ("Tecnología", 0, 0),
+        cursos_demo = [
+            ("7° Básico A", "7° y 8° Básico (JEC - Decreto 169)"),
+            ("8° Básico A", "7° y 8° Básico (JEC - Decreto 169)"),
+            ("1° Medio A", "1° y 2° Medio (JEC - Decreto 1264)"),
+            ("1° Medio B", "1° y 2° Medio (JEC - Decreto 1264)"),
         ]
-        for nombre, prio, doble in asignaturas:
+        for nombre, nivel in cursos_demo:
+            conn.execute(
+                "INSERT INTO cursos (nombre, nivel_mineduc) VALUES (?, ?)", (nombre, nivel)
+            )
+
+        asigs_unicas = {}
+        for nivel_key in [
+            "7° y 8° Básico (JEC - Decreto 169)",
+            "1° y 2° Medio (JEC - Decreto 1264)",
+        ]:
+            for nombre, _h, prio, doble in MALLAS_MINEDUC[nivel_key]["asignaturas"]:
+                if nombre not in asigs_unicas:
+                    asigs_unicas[nombre] = (int(prio), int(doble))
+
+        for nombre, (prio, doble) in asigs_unicas.items():
             conn.execute(
                 "INSERT INTO asignaturas (nombre, prioridad_manana, prefiere_bloque_doble) VALUES (?, ?, ?)",
                 (nombre, prio, doble),
             )
 
+        # (nombre, especialidades, horas_contrato, horas_en_sala_pedagogicas, horas_no_lectivas, max_horas_dia)
         profesores = [
-            ("Camila Rojas", "Matemática", 6),
-            ("Diego Morales", "Matemática, Tecnología", 6),
-            ("Francisca Muñoz", "Lenguaje", 6),
-            ("Sebastián Díaz", "Lenguaje, Historia", 6),
-            ("Valentina Castro", "Ciencias Naturales", 6),
-            ("Matías Soto", "Historia", 6),
-            ("Javiera Herrera", "Inglés", 6),
-            ("Cristóbal Vega", "Educación Física", 6),
-            ("Antonia Silva", "Artes Visuales, Tecnología", 6),
+            ("Camila Rojas", "Matemática", 44, 30, 14, 6),
+            ("Diego Morales", "Matemática, Tecnología", 44, 30, 14, 6),
+            ("Francisca Muñoz", "Lengua y Literatura, Orientación", 44, 30, 14, 6),
+            ("Sebastián Díaz", "Historia, Geografía y Cs. Sociales, Orientación", 40, 26, 14, 6),
+            ("Valentina Castro", "Ciencias Naturales, Ciencias Naturales (Biología), Ciencias Naturales (Química)", 44, 30, 14, 6),
+            ("Rodrigo Peña", "Ciencias Naturales (Física), Tecnología", 30, 20, 10, 6),
+            ("Javiera Herrera", "Inglés", 38, 25, 13, 6),
+            ("Cristóbal Vega", "Educación Física y Salud, Libre Disposición / Talleres", 40, 26, 14, 6),
+            ("Antonia Silva", "Artes Visuales y Música, Artes Visuales / Música, Religión", 38, 25, 13, 6),
         ]
-        for nombre, esp, max_h in profesores:
+        for p in profesores:
             conn.execute(
-                "INSERT INTO profesores (nombre, especialidades, max_horas_dia) VALUES (?, ?, ?)",
-                (nombre, esp, max_h),
+                """
+                INSERT INTO profesores (nombre, especialidades, horas_contrato, horas_en_sala, horas_no_lectivas, max_horas_dia)
+                VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                p,
             )
 
         curso_ids = {r["nombre"]: r["id"] for r in conn.execute("SELECT id, nombre FROM cursos")}
         asig_ids = {r["nombre"]: r["id"] for r in conn.execute("SELECT id, nombre FROM asignaturas")}
         prof_ids = {r["nombre"]: r["id"] for r in conn.execute("SELECT id, nombre FROM profesores")}
 
-        for b in [5, 6, 7, 8]:
+        for b in [7, 8]:
             conn.execute(
                 "INSERT INTO indisponibilidad_profesor (profesor_id, dia, bloque) VALUES (?, ?, ?)",
                 (prof_ids["Camila Rojas"], 4, b),
             )
-        for b in [1, 2]:
-            conn.execute(
-                "INSERT INTO indisponibilidad_profesor (profesor_id, dia, bloque) VALUES (?, ?, ?)",
-                (prof_ids["Cristóbal Vega"], 0, b),
-            )
 
         cargas = [
-            ("1° Medio A", "Matemática", "Camila Rojas", 6),
-            ("1° Medio A", "Lenguaje", "Francisca Muñoz", 6),
-            ("1° Medio A", "Ciencias Naturales", "Valentina Castro", 4),
-            ("1° Medio A", "Historia", "Matías Soto", 4),
-            ("1° Medio A", "Inglés", "Javiera Herrera", 3),
-            ("1° Medio A", "Educación Física", "Cristóbal Vega", 2),
-            ("1° Medio A", "Artes Visuales", "Antonia Silva", 2),
+            # 7° Básico A (36 hrs)
+            ("7° Básico A", "Lengua y Literatura", "Francisca Muñoz", 6),
+            ("7° Básico A", "Matemática", "Camila Rojas", 6),
+            ("7° Básico A", "Inglés", "Javiera Herrera", 3),
+            ("7° Básico A", "Historia, Geografía y Cs. Sociales", "Sebastián Díaz", 4),
+            ("7° Básico A", "Ciencias Naturales", "Valentina Castro", 4),
+            ("7° Básico A", "Artes Visuales y Música", "Antonia Silva", 3),
+            ("7° Básico A", "Educación Física y Salud", "Cristóbal Vega", 2),
+            ("7° Básico A", "Tecnología", "Rodrigo Peña", 1),
+            ("7° Básico A", "Orientación", "Francisca Muñoz", 1),
+            ("7° Básico A", "Religión", "Antonia Silva", 2),
+            ("7° Básico A", "Libre Disposición / Talleres", "Cristóbal Vega", 4),
+            # 8° Básico A (36 hrs)
+            ("8° Básico A", "Lengua y Literatura", "Francisca Muñoz", 6),
+            ("8° Básico A", "Matemática", "Camila Rojas", 6),
+            ("8° Básico A", "Inglés", "Javiera Herrera", 3),
+            ("8° Básico A", "Historia, Geografía y Cs. Sociales", "Sebastián Díaz", 4),
+            ("8° Básico A", "Ciencias Naturales", "Valentina Castro", 4),
+            ("8° Básico A", "Artes Visuales y Música", "Antonia Silva", 3),
+            ("8° Básico A", "Educación Física y Salud", "Cristóbal Vega", 2),
+            ("8° Básico A", "Tecnología", "Rodrigo Peña", 1),
+            ("8° Básico A", "Orientación", "Sebastián Díaz", 1),
+            ("8° Básico A", "Religión", "Antonia Silva", 2),
+            ("8° Básico A", "Libre Disposición / Talleres", "Cristóbal Vega", 4),
+            # 1° Medio A (38 hrs)
+            ("1° Medio A", "Lengua y Literatura", "Francisca Muñoz", 6),
+            ("1° Medio A", "Matemática", "Diego Morales", 7),
+            ("1° Medio A", "Inglés", "Javiera Herrera", 4),
+            ("1° Medio A", "Historia, Geografía y Cs. Sociales", "Sebastián Díaz", 4),
+            ("1° Medio A", "Ciencias Naturales (Biología)", "Valentina Castro", 2),
+            ("1° Medio A", "Ciencias Naturales (Física)", "Rodrigo Peña", 2),
+            ("1° Medio A", "Ciencias Naturales (Química)", "Valentina Castro", 2),
+            ("1° Medio A", "Artes Visuales / Música", "Antonia Silva", 2),
+            ("1° Medio A", "Educación Física y Salud", "Cristóbal Vega", 2),
             ("1° Medio A", "Tecnología", "Diego Morales", 2),
-            ("1° Medio B", "Matemática", "Camila Rojas", 6),
-            ("1° Medio B", "Lenguaje", "Francisca Muñoz", 6),
-            ("1° Medio B", "Ciencias Naturales", "Valentina Castro", 4),
-            ("1° Medio B", "Historia", "Matías Soto", 4),
-            ("1° Medio B", "Inglés", "Javiera Herrera", 3),
-            ("1° Medio B", "Educación Física", "Cristóbal Vega", 2),
-            ("1° Medio B", "Artes Visuales", "Antonia Silva", 2),
-            ("1° Medio B", "Tecnología", "Diego Morales", 2),
-            ("2° Medio A", "Matemática", "Diego Morales", 6),
-            ("2° Medio A", "Lenguaje", "Sebastián Díaz", 6),
-            ("2° Medio A", "Ciencias Naturales", "Valentina Castro", 4),
-            ("2° Medio A", "Historia", "Matías Soto", 4),
-            ("2° Medio A", "Inglés", "Javiera Herrera", 3),
-            ("2° Medio A", "Educación Física", "Cristóbal Vega", 2),
-            ("2° Medio A", "Artes Visuales", "Antonia Silva", 2),
-            ("2° Medio A", "Tecnología", "Antonia Silva", 2),
-            ("2° Medio B", "Matemática", "Diego Morales", 6),
-            ("2° Medio B", "Lenguaje", "Sebastián Díaz", 6),
-            ("2° Medio B", "Ciencias Naturales", "Valentina Castro", 4),
-            ("2° Medio B", "Historia", "Sebastián Díaz", 4),
-            ("2° Medio B", "Inglés", "Javiera Herrera", 3),
-            ("2° Medio B", "Educación Física", "Cristóbal Vega", 2),
-            ("2° Medio B", "Artes Visuales", "Antonia Silva", 2),
-            ("2° Medio B", "Tecnología", "Antonia Silva", 2),
+            ("1° Medio A", "Orientación", "Sebastián Díaz", 1),
+            ("1° Medio A", "Religión", "Antonia Silva", 2),
+            ("1° Medio A", "Libre Disposición / Talleres", "Cristóbal Vega", 2),
+            # 1° Medio B (38 hrs)
+            ("1° Medio B", "Lengua y Literatura", "Francisca Muñoz", 6),
+            ("1° Medio B", "Matemática", "Diego Morales", 7),
+            ("1° Medio B", "Inglés", "Javiera Herrera", 4),
+            ("1° Medio B", "Historia, Geografía y Cs. Sociales", "Sebastián Díaz", 4),
+            ("1° Medio B", "Ciencias Naturales (Biología)", "Valentina Castro", 2),
+            ("1° Medio B", "Ciencias Naturales (Física)", "Rodrigo Peña", 2),
+            ("1° Medio B", "Ciencias Naturales (Química)", "Valentina Castro", 2),
+            ("1° Medio B", "Artes Visuales / Música", "Antonia Silva", 2),
+            ("1° Medio B", "Educación Física y Salud", "Cristóbal Vega", 2),
+            ("1° Medio B", "Tecnología", "Rodrigo Peña", 2),
+            ("1° Medio B", "Orientación", "Francisca Muñoz", 1),
+            ("1° Medio B", "Religión", "Antonia Silva", 2),
+            ("1° Medio B", "Libre Disposición / Talleres", "Cristóbal Vega", 2),
         ]
         for c_nom, a_nom, p_nom, horas in cargas:
             conn.execute(
@@ -223,15 +318,99 @@ def cargar_datos_ejemplo() -> None:
                 (curso_ids[c_nom], asig_ids[a_nom], prof_ids[p_nom], horas),
             )
 
+        conn.execute(
+            """
+            INSERT INTO reglas_personalizadas (texto_original, explicacion, tipo_regla, parametros_json, es_dura, peso, activa)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                "Educación Física nunca justo después de almuerzo (bloque 7)",
+                "Regla DURA: Educación Física y Salud no se asignará en el bloque 7 (post-almuerzo).",
+                "asignatura_evitar_bloques",
+                json.dumps({"asignatura": "Educación Física y Salud", "bloques": [7]}),
+                1,
+                15,
+                1,
+            ),
+        )
+
+
+def listar_jornada() -> List[Dict]:
+    with get_connection() as conn:
+        return [
+            dict(r)
+            for r in conn.execute("SELECT * FROM jornada_bloques ORDER BY orden ASC")
+        ]
+
+
+def guardar_jornada(items: List[Dict]) -> None:
+    """Reemplaza la estructura completa de la jornada renumerando bloques de clase secuencialmente."""
+    with get_connection() as conn:
+        conn.execute("DELETE FROM jornada_bloques")
+        num_bloque = 0
+        for idx, it in enumerate(items, start=1):
+            tipo = it["tipo"]
+            if tipo == "clase":
+                num_bloque += 1
+                nb = num_bloque
+            else:
+                nb = None
+            conn.execute(
+                """
+                INSERT INTO jornada_bloques (orden, tipo, numero_bloque, etiqueta, hora_inicio, hora_fin, es_manana)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    idx,
+                    tipo,
+                    nb,
+                    it["etiqueta"].strip(),
+                    it["hora_inicio"].strip(),
+                    it["hora_fin"].strip(),
+                    int(it.get("es_manana", 1)),
+                ),
+            )
+
+
+def obtener_info_bloques_clase() -> Dict:
+    jornada = listar_jornada()
+    bloques = []
+    horarios = {}
+    bloques_manana = set()
+    pares_sin_pausa = []
+
+    prev_item = None
+    for item in jornada:
+        if item["tipo"] == "clase" and item["numero_bloque"] is not None:
+            b = item["numero_bloque"]
+            bloques.append(b)
+            horarios[b] = f"{item['hora_inicio']} - {item['hora_fin']}"
+            if item["es_manana"]:
+                bloques_manana.add(b)
+            if prev_item is not None and prev_item["tipo"] == "clase":
+                pares_sin_pausa.append((prev_item["numero_bloque"], b))
+        prev_item = item
+
+    return {
+        "jornada": jornada,
+        "bloques": bloques,
+        "horarios": horarios,
+        "bloques_manana": bloques_manana,
+        "pares_consecutivos_sin_pausa": pares_sin_pausa,
+    }
+
 
 def listar_cursos() -> List[Dict]:
     with get_connection() as conn:
         return [dict(r) for r in conn.execute("SELECT * FROM cursos ORDER BY nombre")]
 
 
-def crear_curso(nombre: str) -> None:
+def crear_curso(nombre: str, nivel_mineduc: str = "") -> None:
     with get_connection() as conn:
-        conn.execute("INSERT INTO cursos (nombre) VALUES (?)", (nombre.strip(),))
+        conn.execute(
+            "INSERT INTO cursos (nombre, nivel_mineduc) VALUES (?, ?)",
+            (nombre.strip(), nivel_mineduc.strip()),
+        )
 
 
 def eliminar_curso(curso_id: int) -> None:
@@ -247,7 +426,13 @@ def listar_asignaturas() -> List[Dict]:
 def crear_asignatura(nombre: str, prioridad_manana: bool, prefiere_bloque_doble: bool) -> None:
     with get_connection() as conn:
         conn.execute(
-            "INSERT INTO asignaturas (nombre, prioridad_manana, prefiere_bloque_doble) VALUES (?, ?, ?)",
+            """
+            INSERT INTO asignaturas (nombre, prioridad_manana, prefiere_bloque_doble)
+            VALUES (?, ?, ?)
+            ON CONFLICT(nombre) DO UPDATE SET
+                prioridad_manana = excluded.prioridad_manana,
+                prefiere_bloque_doble = excluded.prefiere_bloque_doble
+            """,
             (nombre.strip(), int(prioridad_manana), int(prefiere_bloque_doble)),
         )
 
@@ -257,16 +442,79 @@ def eliminar_asignatura(asignatura_id: int) -> None:
         conn.execute("DELETE FROM asignaturas WHERE id = ?", (asignatura_id,))
 
 
+def importar_malla_mineduc_nivel(nivel_key: str) -> int:
+    malla = MALLAS_MINEDUC.get(nivel_key)
+    if not malla:
+        return 0
+    agregadas = 0
+    with get_connection() as conn:
+        for nombre, _horas, prio, doble in malla["asignaturas"]:
+            cur = conn.execute(
+                """
+                INSERT OR IGNORE INTO asignaturas (nombre, prioridad_manana, prefiere_bloque_doble)
+                VALUES (?, ?, ?)
+                """,
+                (nombre, int(prio), int(doble)),
+            )
+            if cur.rowcount > 0:
+                agregadas += 1
+    return agregadas
+
+
 def listar_profesores() -> List[Dict]:
     with get_connection() as conn:
         return [dict(r) for r in conn.execute("SELECT * FROM profesores ORDER BY nombre")]
 
 
-def crear_profesor(nombre: str, especialidades: str, max_horas_dia: int) -> None:
+def crear_profesor(
+    nombre: str,
+    especialidades: str,
+    horas_contrato: int,
+    horas_en_sala: int,
+    horas_no_lectivas: int,
+    max_horas_dia: int,
+) -> None:
     with get_connection() as conn:
         conn.execute(
-            "INSERT INTO profesores (nombre, especialidades, max_horas_dia) VALUES (?, ?, ?)",
-            (nombre.strip(), especialidades.strip(), max_horas_dia),
+            """
+            INSERT INTO profesores (
+                nombre, especialidades, horas_contrato, horas_en_sala, horas_no_lectivas, max_horas_dia
+            ) VALUES (?, ?, ?, ?, ?, ?)
+            """,
+            (
+                nombre.strip(),
+                especialidades.strip(),
+                int(horas_contrato),
+                int(horas_en_sala),
+                int(horas_no_lectivas),
+                int(max_horas_dia),
+            ),
+        )
+
+
+def actualizar_profesor(
+    profesor_id: int,
+    especialidades: str,
+    horas_contrato: int,
+    horas_en_sala: int,
+    horas_no_lectivas: int,
+    max_horas_dia: int,
+) -> None:
+    with get_connection() as conn:
+        conn.execute(
+            """
+            UPDATE profesores
+            SET especialidades = ?, horas_contrato = ?, horas_en_sala = ?, horas_no_lectivas = ?, max_horas_dia = ?
+            WHERE id = ?
+            """,
+            (
+                especialidades.strip(),
+                int(horas_contrato),
+                int(horas_en_sala),
+                int(horas_no_lectivas),
+                int(max_horas_dia),
+                profesor_id,
+            ),
         )
 
 
@@ -315,6 +563,8 @@ def listar_carga_academica() -> List[Dict]:
                 a.prefiere_bloque_doble,
                 ca.profesor_id,
                 p.nombre AS profesor_nombre,
+                p.horas_en_sala,
+                p.horas_no_lectivas,
                 p.max_horas_dia,
                 ca.horas_semanales
             FROM carga_academica ca
@@ -343,6 +593,60 @@ def guardar_carga_academica(curso_id: int, asignatura_id: int, profesor_id: int,
 def eliminar_carga_academica(carga_id: int) -> None:
     with get_connection() as conn:
         conn.execute("DELETE FROM carga_academica WHERE id = ?", (carga_id,))
+
+
+def listar_reglas(solo_activas: bool = False) -> List[Dict]:
+    with get_connection() as conn:
+        query = "SELECT * FROM reglas_personalizadas"
+        if solo_activas:
+            query += " WHERE activa = 1"
+        query += " ORDER BY id DESC"
+        rows = conn.execute(query).fetchall()
+        resultado = []
+        for r in rows:
+            d = dict(r)
+            d["parametros"] = json.loads(d["parametros_json"])
+            resultado.append(d)
+        return resultado
+
+
+def guardar_regla(
+    texto_original: str,
+    explicacion: str,
+    tipo_regla: str,
+    parametros: Dict,
+    es_dura: bool = True,
+    peso: int = 15,
+) -> None:
+    with get_connection() as conn:
+        conn.execute(
+            """
+            INSERT INTO reglas_personalizadas (
+                texto_original, explicacion, tipo_regla, parametros_json, es_dura, peso, activa
+            ) VALUES (?, ?, ?, ?, ?, ?, 1)
+            """,
+            (
+                texto_original.strip(),
+                explicacion.strip(),
+                tipo_regla,
+                json.dumps(parametros, ensure_ascii=False),
+                int(es_dura),
+                int(peso),
+            ),
+        )
+
+
+def toggle_regla(regla_id: int, activa: bool) -> None:
+    with get_connection() as conn:
+        conn.execute(
+            "UPDATE reglas_personalizadas SET activa = ? WHERE id = ?",
+            (int(activa), regla_id),
+        )
+
+
+def eliminar_regla(regla_id: int) -> None:
+    with get_connection() as conn:
+        conn.execute("DELETE FROM reglas_personalizadas WHERE id = ?", (regla_id,))
 
 
 def guardar_horario(entradas: List[Dict]) -> None:

@@ -1,24 +1,26 @@
 from collections import defaultdict
-from typing import Dict, List, Set, Tuple
+from typing import Dict, List, Optional, Set, Tuple
 import time
 
 from ortools.sat.python import cp_model
 
-from src.database import BLOQUES_MANANA_DEFAULT, BLOQUES_POR_DIA_DEFAULT, DIAS_SEMANA
+from src.database import DIAS_SEMANA
 
 
 def validar_factibilidad_previa(
     cargas: List[Dict],
     indisponibilidades: Set[Tuple[int, int, int]],
-    bloques_por_dia: int = BLOQUES_POR_DIA_DEFAULT,
+    bloques: List[int],
 ) -> List[str]:
     """Detecta problemas obvios antes de correr el solver para dar mensajes claros."""
     errores = []
-    total_bloques_semana = len(DIAS_SEMANA) * bloques_por_dia
+    total_bloques_semana = len(DIAS_SEMANA) * len(bloques)
+    bloques_set = set(bloques)
 
     horas_por_curso = defaultdict(int)
     horas_por_profe = defaultdict(int)
     max_dia_profe = {}
+    tope_sala_profe = {}
     nombre_curso = {}
     nombre_profe = {}
 
@@ -26,17 +28,24 @@ def validar_factibilidad_previa(
         horas_por_curso[c["curso_id"]] += c["horas_semanales"]
         horas_por_profe[c["profesor_id"]] += c["horas_semanales"]
         max_dia_profe[c["profesor_id"]] = c["max_horas_dia"]
+        tope_sala_profe[c["profesor_id"]] = c.get("horas_en_sala", 40)
         nombre_curso[c["curso_id"]] = c["curso_nombre"]
         nombre_profe[c["profesor_id"]] = c["profesor_nombre"]
 
     for cid, h in horas_por_curso.items():
         if h > total_bloques_semana:
             errores.append(
-                f"El curso {nombre_curso[cid]} tiene {h} horas asignadas, pero solo hay {total_bloques_semana} bloques semanales."
+                f"El curso {nombre_curso[cid]} tiene {h} horas asignadas, pero la jornada solo tiene {total_bloques_semana} bloques semanales."
             )
 
     for pid, h in horas_por_profe.items():
-        bloqueados = sum(1 for (p, _, _) in indisponibilidades if p == pid)
+        if h > tope_sala_profe[pid]:
+            errores.append(
+                f"{nombre_profe[pid]} tiene {h} horas en sala asignadas, superando su tope contractual de {tope_sala_profe[pid]} horas en sala."
+            )
+        bloqueados = sum(
+            1 for (p, _, b) in indisponibilidades if p == pid and b in bloques_set
+        )
         disponibles = total_bloques_semana - bloqueados
         if h > disponibles:
             errores.append(
@@ -51,11 +60,161 @@ def validar_factibilidad_previa(
     return errores
 
 
+def _aplicar_reglas_personalizadas(
+    model: cp_model.CpModel,
+    x: Dict,
+    objetivo: List,
+    cargas: List[Dict],
+    reglas: List[Dict],
+    bloques: List[int],
+    cargas_por_profesor: Dict[int, List[Dict]],
+) -> List[str]:
+    """Traduce cada regla estructurada (generada por IA o manual) a restricciones OR-Tools CP-SAT."""
+    avisos = []
+    dias_todos = list(range(len(DIAS_SEMANA)))
+    bloques_set = set(bloques)
+
+    prof_nombre_a_id = {c["profesor_nombre"].lower(): c["profesor_id"] for c in cargas}
+
+    for r in reglas:
+        tipo = r["tipo_regla"]
+        params = r["parametros"]
+        es_dura = bool(r["es_dura"])
+        peso = int(r.get("peso", 15))
+        rid = r["id"]
+
+        if tipo == "profesor_no_disponible":
+            p_nom = (params.get("profesor") or "").lower()
+            pid = prof_nombre_a_id.get(p_nom)
+            if pid is None:
+                avisos.append(f"Regla #{rid} ignorada: profesor '{params.get('profesor')}' sin carga activa.")
+                continue
+            dias_r = [d for d in params.get("dias", dias_todos) if d in dias_todos]
+            bloques_r = [b for b in params.get("bloques", bloques) if b in bloques_set]
+            for c in cargas_por_profesor.get(pid, []):
+                for d in dias_r:
+                    for b in bloques_r:
+                        if es_dura:
+                            model.Add(x[(c["id"], d, b)] == 0)
+                        else:
+                            objetivo.append(-peso * x[(c["id"], d, b)])
+
+        elif tipo == "asignatura_rango_bloques":
+            a_nom = (params.get("asignatura") or "").lower()
+            c_nom = (params.get("curso") or "").lower() or None
+            dias_r = [d for d in params.get("dias", dias_todos) if d in dias_todos]
+            permitidos = {b for b in params.get("bloques", bloques) if b in bloques_set}
+            prohibidos = [b for b in bloques if b not in permitidos]
+            for c in cargas:
+                if c["asignatura_nombre"].lower() != a_nom:
+                    continue
+                if c_nom and c["curso_nombre"].lower() != c_nom:
+                    continue
+                for d in dias_r:
+                    for b in prohibidos:
+                        if es_dura:
+                            model.Add(x[(c["id"], d, b)] == 0)
+                        else:
+                            objetivo.append(-peso * x[(c["id"], d, b)])
+
+        elif tipo == "asignatura_evitar_bloques":
+            a_nom = (params.get("asignatura") or "").lower()
+            c_nom = (params.get("curso") or "").lower() or None
+            dias_r = [d for d in params.get("dias", dias_todos) if d in dias_todos]
+            evitar = [b for b in params.get("bloques", []) if b in bloques_set]
+            for c in cargas:
+                if c["asignatura_nombre"].lower() != a_nom:
+                    continue
+                if c_nom and c["curso_nombre"].lower() != c_nom:
+                    continue
+                for d in dias_r:
+                    for b in evitar:
+                        if es_dura:
+                            model.Add(x[(c["id"], d, b)] == 0)
+                        else:
+                            objetivo.append(-peso * x[(c["id"], d, b)])
+
+        elif tipo == "curso_evitar_dia":
+            c_nom = (params.get("curso") or "").lower()
+            a_nom = (params.get("asignatura") or "").lower() or None
+            dias_r = [d for d in params.get("dias", []) if d in dias_todos]
+            for c in cargas:
+                if c["curso_nombre"].lower() != c_nom:
+                    continue
+                if a_nom and c["asignatura_nombre"].lower() != a_nom:
+                    continue
+                for d in dias_r:
+                    for b in bloques:
+                        if es_dura:
+                            model.Add(x[(c["id"], d, b)] == 0)
+                        else:
+                            objetivo.append(-peso * x[(c["id"], d, b)])
+
+        elif tipo == "bloque_fijo":
+            c_nom = (params.get("curso") or "").lower()
+            a_nom = (params.get("asignatura") or "").lower()
+            d = params.get("dia")
+            b = params.get("bloque")
+            if d not in dias_todos or b not in bloques_set:
+                continue
+            for c in cargas:
+                if c["curso_nombre"].lower() == c_nom and c["asignatura_nombre"].lower() == a_nom:
+                    if es_dura:
+                        model.Add(x[(c["id"], d, b)] == 1)
+                    else:
+                        objetivo.append(peso * x[(c["id"], d, b)])
+
+        elif tipo == "profesor_max_horas_dia_especifico":
+            p_nom = (params.get("profesor") or "").lower()
+            pid = prof_nombre_a_id.get(p_nom)
+            if pid is None:
+                continue
+            dias_r = [d for d in params.get("dias", dias_todos) if d in dias_todos]
+            max_h = int(params.get("max_horas", 4))
+            lista_cargas = cargas_por_profesor.get(pid, [])
+            for d in dias_r:
+                suma_dia = sum(x[(c["id"], d, b)] for c in lista_cargas for b in bloques)
+                if es_dura:
+                    model.Add(suma_dia <= max_h)
+                else:
+                    exceso = model.NewIntVar(0, len(bloques), f"exc_r{rid}_d{d}")
+                    model.Add(exceso >= suma_dia - max_h)
+                    objetivo.append(-peso * exceso)
+
+        elif tipo == "mismo_bloque_libre_profesores":
+            nombres_p = [n.lower() for n in params.get("profesores", [])]
+            pids = [prof_nombre_a_id[n] for n in nombres_p if n in prof_nombre_a_id]
+            if len(pids) < 2:
+                continue
+            cant = int(params.get("cantidad_bloques_semana", 1))
+            dias_r = [d for d in params.get("dias", dias_todos) if d in dias_todos]
+            libres_vars = []
+            for d in dias_r:
+                for b in bloques:
+                    v_libre = model.NewBoolVar(f"libre_r{rid}_d{d}_b{b}")
+                    suma_ocup = sum(
+                        x[(c["id"], d, b)]
+                        for pid in pids
+                        for c in cargas_por_profesor.get(pid, [])
+                    )
+                    model.Add(suma_ocup == 0).OnlyEnforceIf(v_libre)
+                    model.Add(suma_ocup >= 1).OnlyEnforceIf(v_libre.Not())
+                    libres_vars.append(v_libre)
+            if es_dura:
+                model.Add(sum(libres_vars) >= cant)
+            else:
+                cumplidos = model.NewIntVar(0, cant, f"cump_r{rid}")
+                model.Add(cumplidos <= sum(libres_vars))
+                objetivo.append(peso * cumplidos)
+
+    return avisos
+
+
 def generar_horario_ortools(
     cargas: List[Dict],
     indisponibilidades: List[Tuple[int, int, int]],
-    bloques_por_dia: int = BLOQUES_POR_DIA_DEFAULT,
-    bloques_manana: int = BLOQUES_MANANA_DEFAULT,
+    info_jornada: Dict,
+    reglas_activas: Optional[List[Dict]] = None,
     peso_manana: int = 10,
     peso_bloque_doble: int = 6,
     peso_compacto_profesor: int = 3,
@@ -64,8 +223,15 @@ def generar_horario_ortools(
     if not cargas:
         return {"ok": False, "mensaje": "No hay carga académica registrada."}
 
+    bloques = info_jornada["bloques"]
+    bloques_manana = info_jornada["bloques_manana"]
+    pares_sin_pausa = info_jornada["pares_consecutivos_sin_pausa"]
+
+    if not bloques:
+        return {"ok": False, "mensaje": "La jornada no tiene bloques de clase configurados."}
+
     indisp_set = set(indisponibilidades)
-    errores_previos = validar_factibilidad_previa(cargas, indisp_set, bloques_por_dia)
+    errores_previos = validar_factibilidad_previa(cargas, indisp_set, bloques)
     if errores_previos:
         return {"ok": False, "mensaje": "\n".join(errores_previos)}
 
@@ -73,7 +239,6 @@ def generar_horario_ortools(
     model = cp_model.CpModel()
 
     dias = range(len(DIAS_SEMANA))
-    bloques = range(1, bloques_por_dia + 1)
 
     x = {}
     for c in cargas:
@@ -86,6 +251,7 @@ def generar_horario_ortools(
                 if (pid, d, b) in indisp_set:
                     model.Add(var == 0)
 
+    # 1. Cumplir exactamente las horas semanales de cada carga
     for c in cargas:
         cid = c["id"]
         model.Add(
@@ -100,11 +266,13 @@ def generar_horario_ortools(
         cargas_por_profesor[c["profesor_id"]].append(c)
         max_horas_profesor[c["profesor_id"]] = c["max_horas_dia"]
 
-    for curso_id, lista_cargas in cargas_por_curso.items():
+    # 2. Cero topes por curso
+    for _curso_id, lista_cargas in cargas_por_curso.items():
         for d in dias:
             for b in bloques:
                 model.Add(sum(x[(c["id"], d, b)] for c in lista_cargas) <= 1)
 
+    # 3. Cero topes por profesor y tope máximo diario en sala
     for prof_id, lista_cargas in cargas_por_profesor.items():
         for d in dias:
             for b in bloques:
@@ -114,6 +282,7 @@ def generar_horario_ortools(
                 <= max_horas_profesor[prof_id]
             )
 
+    # 4. Máximo 2 bloques diarios de la misma asignatura por curso
     for c in cargas:
         cid = c["id"]
         for d in dias:
@@ -121,28 +290,39 @@ def generar_horario_ortools(
 
     objetivo = []
 
+    # Reglas personalizadas (traducidas por IA o manuales)
+    avisos = []
+    if reglas_activas:
+        avisos = _aplicar_reglas_personalizadas(
+            model, x, objetivo, cargas, reglas_activas, bloques, cargas_por_profesor
+        )
+
+    # Preferencia 1: Prioridad mañana (respetando bloques marcados como mañana en la jornada)
     if peso_manana > 0:
         for c in cargas:
             if c["prioridad_manana"]:
                 cid = c["id"]
                 for d in dias:
-                    for b in range(1, min(bloques_manana, bloques_por_dia) + 1):
-                        objetivo.append(peso_manana * x[(cid, d, b)])
+                    for b in bloques:
+                        if b in bloques_manana:
+                            objetivo.append(peso_manana * x[(cid, d, b)])
 
-    if peso_bloque_doble > 0:
+    # Preferencia 2: Bloques dobles consecutivos SIN recreo ni almuerzo entre medio
+    if peso_bloque_doble > 0 and pares_sin_pausa:
         for c in cargas:
             if c["prefiere_bloque_doble"] and c["horas_semanales"] >= 2:
                 cid = c["id"]
                 for d in dias:
-                    for b in range(1, bloques_por_dia):
-                        par = model.NewBoolVar(f"par_c{cid}_d{d}_b{b}")
-                        model.AddBoolAnd([x[(cid, d, b)], x[(cid, d, b + 1)]]).OnlyEnforceIf(par)
+                    for b1, b2 in pares_sin_pausa:
+                        par = model.NewBoolVar(f"par_c{cid}_d{d}_b{b1}_{b2}")
+                        model.AddBoolAnd([x[(cid, d, b1)], x[(cid, d, b2)]]).OnlyEnforceIf(par)
                         model.AddBoolOr(
-                            [x[(cid, d, b)].Not(), x[(cid, d, b + 1)].Not()]
+                            [x[(cid, d, b1)].Not(), x[(cid, d, b2)].Not()]
                         ).OnlyEnforceIf(par.Not())
                         objetivo.append(peso_bloque_doble * par)
 
-    if peso_compacto_profesor > 0:
+    # Preferencia 3: Compactar horario docente (menos ventanas)
+    if peso_compacto_profesor > 0 and len(bloques) >= 2:
         for prof_id, lista_cargas in cargas_por_profesor.items():
             for d in dias:
                 ocupado = {}
@@ -150,11 +330,12 @@ def generar_horario_ortools(
                     occ = model.NewBoolVar(f"occ_p{prof_id}_d{d}_b{b}")
                     model.Add(occ == sum(x[(c["id"], d, b)] for c in lista_cargas))
                     ocupado[b] = occ
-                for b in range(1, bloques_por_dia):
-                    seg = model.NewBoolVar(f"seg_p{prof_id}_d{d}_b{b}")
-                    model.AddBoolAnd([ocupado[b], ocupado[b + 1]]).OnlyEnforceIf(seg)
+                for idx in range(len(bloques) - 1):
+                    b1, b2 = bloques[idx], bloques[idx + 1]
+                    seg = model.NewBoolVar(f"seg_p{prof_id}_d{d}_b{b1}_{b2}")
+                    model.AddBoolAnd([ocupado[b1], ocupado[b2]]).OnlyEnforceIf(seg)
                     model.AddBoolOr(
-                        [ocupado[b].Not(), ocupado[b + 1].Not()]
+                        [ocupado[b1].Not(), ocupado[b2].Not()]
                     ).OnlyEnforceIf(seg.Not())
                     objetivo.append(peso_compacto_profesor * seg)
 
@@ -173,7 +354,7 @@ def generar_horario_ortools(
             "ok": False,
             "mensaje": (
                 "No se encontró un horario factible con las restricciones actuales. "
-                "Revisa si algún profesor tiene demasiados bloques bloqueados o un tope diario muy bajo."
+                "Revisa si alguna regla dura personalizada entra en conflicto o si un profesor tiene demasiados bloques bloqueados."
             ),
             "duracion": duracion,
         }
@@ -198,7 +379,7 @@ def generar_horario_ortools(
                     )
                     if c["prioridad_manana"]:
                         total_prio_manana += 1
-                        if b <= bloques_manana:
+                        if b in bloques_manana:
                             cumplidas_manana += 1
 
     pct_manana = (
@@ -212,10 +393,12 @@ def generar_horario_ortools(
         "estado": "Óptimo" if status == cp_model.OPTIMAL else "Factible",
         "duracion": duracion,
         "horario": horario_resultado,
+        "avisos": avisos,
         "metricas": {
             "total_bloques": len(horario_resultado),
             "pct_prioridad_manana": pct_manana,
             "cumplidas_manana": cumplidas_manana,
             "total_prio_manana": total_prio_manana,
+            "reglas_aplicadas": len(reglas_activas or []),
         },
     }

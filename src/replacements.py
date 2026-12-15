@@ -11,6 +11,10 @@ def buscar_reemplazos_disponibles(
     asignatura_objetivo: Optional[str] = None,
     profesor_ausente_id: Optional[int] = None,
 ) -> List[Dict]:
+    """
+    Devuelve la lista de profesores disponibles en un (dia, bloque) específico,
+    ordenados por conveniencia e incluyendo sus horas lectivas y no lectivas.
+    """
     indisp_set = set(indisponibilidades)
 
     ocupados_en_bloque = set()
@@ -40,7 +44,13 @@ def buscar_reemplazos_disponibles(
         especialidades_lista = [
             e.strip().lower() for e in p["especialidades"].split(",") if e.strip()
         ]
-        misma_asignatura = bool(asig_obj_norm and asig_obj_norm in especialidades_lista)
+        misma_asignatura = bool(
+            asig_obj_norm
+            and any(
+                asig_obj_norm == e or asig_obj_norm in e or e in asig_obj_norm
+                for e in especialidades_lista
+            )
+        )
         horas_hoy = horas_por_profe_ese_dia[pid]
         en_colegio_hoy = horas_hoy > 0
         supera_tope_diario = horas_hoy >= p["max_horas_dia"]
@@ -55,6 +65,8 @@ def buscar_reemplazos_disponibles(
                 "horas_hoy": horas_hoy,
                 "max_horas_dia": p["max_horas_dia"],
                 "horas_semana": horas_totales_semana[pid],
+                "horas_en_sala": p.get("horas_en_sala", 30),
+                "horas_no_lectivas": p.get("horas_no_lectivas", 14),
                 "supera_tope_diario": supera_tope_diario,
             }
         )
