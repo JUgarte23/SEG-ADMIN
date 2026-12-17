@@ -271,11 +271,13 @@ def render_matriz_disponibilidad(
     bloque_almuerzo: int = None,
     etiqueta_almuerzo: str = "Almuerzo",
     bloques_ocultos: set = None,
+    cursos_para_aplicar: list = None,
 ) -> int:
     """
     Componente reutilizable de matriz Días × Bloques (para Cursos y Docentes).
+    Usa st.form para que marcar/desmarcar casillas sea instantáneo sin recargar la página en cada clic.
     Casilla marcada = ✅ PERMITIDO / DISPONIBLE; desmarcada = 🚫 BLOQUEADO.
-    Retorna la cantidad de bloques DE CLASE habilitados.
+    Retorna la cantidad de bloques DE CLASE habilitados actualmente guardados.
     """
     st.caption(titulo_ayuda)
     ocultos_set = set(bloques_ocultos or set())
@@ -310,111 +312,140 @@ def render_matriz_disponibilidad(
         on_save_callback(entity_id, nuevos)
         st.rerun()
 
-    # Matriz visual con recreos y almuerzo como referencia
-    cols_header = st.columns([2.2] + [1] * len(DIAS_SEMANA))
-    cols_header[0].markdown("**Bloque / Horario**")
-    for idx, d_nom in enumerate(DIAS_SEMANA):
-        cols_header[idx + 1].markdown(f"**{d_nom}**")
+    # Formulario: marcar/desmarcar casillas NO recarga la página hasta presionar Guardar
+    with st.form(f"{prefix_key}_form_{entity_id}"):
+        cols_header = st.columns([2.2] + [1] * len(DIAS_SEMANA))
+        cols_header[0].markdown("**Bloque / Horario**")
+        for idx, d_nom in enumerate(DIAS_SEMANA):
+            cols_header[idx + 1].markdown(f"**{d_nom}**")
 
-    nuevos_bloqueados = []
-    habilitados_count = 0
+        nuevos_bloqueados = []
+        habilitados_count = 0
 
-    for item in info_jornada["jornada"]:
-        hi = str(item.get("hora_inicio") or "").strip()
-        hf = str(item.get("hora_fin") or "").strip()
-        hora_txt = f"{hi} - {hf}" if (hi and hf) else (hi or hf)
-        suf_hora = f" ({hora_txt})" if hora_txt else ""
-        if item["tipo"] != "clase":
-            icono = "☕" if item["tipo"] == "recreo" else "🍽️"
-            st.markdown(
-                f"<div style='background:#F4F7FB; border-left:4px solid "
-                f"{SEG_VERDE if item['tipo']=='recreo' else SEG_NARANJO}; "
-                f"padding:3px 10px; border-radius:4px; font-size:0.82rem; color:#4A5B70; margin:3px 0;'>"
-                f"{icono} <strong>{item['etiqueta']}</strong>{suf_hora}</div>",
-                unsafe_allow_html=True,
-            )
-            continue
+        for item in info_jornada["jornada"]:
+            hi = str(item.get("hora_inicio") or "").strip()
+            hf = str(item.get("hora_fin") or "").strip()
+            hora_txt = f"{hi} - {hf}" if (hi and hf) else (hi or hf)
+            suf_hora = f" ({hora_txt})" if hora_txt else ""
+            if item["tipo"] != "clase":
+                icono = "☕" if item["tipo"] == "recreo" else "🍽️"
+                st.markdown(
+                    f"<div style='background:#F4F7FB; border-left:4px solid "
+                    f"{SEG_VERDE if item['tipo']=='recreo' else SEG_NARANJO}; "
+                    f"padding:3px 10px; border-radius:4px; font-size:0.82rem; color:#4A5B70; margin:3px 0;'>"
+                    f"{icono} <strong>{item['etiqueta']}</strong>{suf_hora}</div>",
+                    unsafe_allow_html=True,
+                )
+                continue
 
-        b = item["numero_bloque"]
-        if b in ocultos_set:
-            st.markdown(
-                f"<div style='background:#F3F4F6; border-left:4px solid #9CA3AF; "
-                f"padding:4px 10px; border-radius:4px; font-size:0.82rem; color:#6B7280; margin:3px 0;'>"
-                f"🏁 <strong>Bloque {b}</strong>{suf_hora} — <em>Solo Enseñanza Media (Básica ya terminó su jornada)</em></div>",
-                unsafe_allow_html=True,
-            )
-            continue
-        if bloque_almuerzo is not None and b == bloque_almuerzo:
-            st.markdown(
-                f"<div style='background:#FDF1E6; border-left:4px solid {SEG_NARANJO}; "
-                f"padding:4px 10px; border-radius:4px; font-size:0.82rem; color:#9A4D09; margin:3px 0;'>"
-                f"🍽️ <strong>{etiqueta_almuerzo} (Bloque {b})</strong>{suf_hora} — <em>Turno automático (sin clases)</em></div>",
-                unsafe_allow_html=True,
-            )
-            continue
+            b = item["numero_bloque"]
+            if b in ocultos_set:
+                st.markdown(
+                    f"<div style='background:#F3F4F6; border-left:4px solid #9CA3AF; "
+                    f"padding:4px 10px; border-radius:4px; font-size:0.82rem; color:#6B7280; margin:3px 0;'>"
+                    f"🏁 <strong>Bloque {b}</strong>{suf_hora} — <em>Solo Enseñanza Media (Básica ya terminó su jornada)</em></div>",
+                    unsafe_allow_html=True,
+                )
+                continue
+            if bloque_almuerzo is not None and b == bloque_almuerzo:
+                st.markdown(
+                    f"<div style='background:#FDF1E6; border-left:4px solid {SEG_NARANJO}; "
+                    f"padding:4px 10px; border-radius:4px; font-size:0.82rem; color:#9A4D09; margin:3px 0;'>"
+                    f"🍽️ <strong>{etiqueta_almuerzo} (Bloque {b})</strong>{suf_hora} — <em>Turno automático (sin clases)</em></div>",
+                    unsafe_allow_html=True,
+                )
+                continue
 
-        turno_ico = "🌅" if item["es_manana"] else "🌇"
-        nota_alm = ""
-        if incluir_extra_docente and alm_dif:
-            if b == b_alm_b:
-                nota_alm = " _(🍽️ Alm. Bás / Media)_"
-            elif b == b_alm_m:
-                nota_alm = " _(🍽️ Alm. Med / Bás)_"
-            elif b_solo_m is not None and b == b_solo_m:
-                nota_alm = " _(Solo Media)_"
-        cols = st.columns([2.2] + [1] * len(DIAS_SEMANA))
-        cols[0].write(f"{turno_ico} **Bloque {b}**{suf_hora}{nota_alm}")
-
-        for d_idx in range(len(DIAS_SEMANA)):
-            permitido = cols[d_idx + 1].checkbox(
-                "Permitido",
-                value=(d_idx, b) not in bloqueados_actuales,
-                key=f"{prefix_key}_chk_{entity_id}_{d_idx}_{b}",
-                label_visibility="collapsed",
-            )
-            if permitido:
-                habilitados_count += 1
-            else:
-                nuevos_bloqueados.append((d_idx, b))
-
-    hab_extra_count = 0
-    if bloques_extra:
-        st.markdown(
-            f"<div style='background:#EDF5FC; border-left:4px solid {SEG_AZUL}; "
-            f"padding:4px 10px; border-radius:4px; font-size:0.82rem; color:{SEG_AZUL}; margin:8px 0 4px 0;'>"
-            f"📝 <strong>Bloques post-clases / No lectivos (solo docentes — salida más tarde)</strong></div>",
-            unsafe_allow_html=True,
-        )
-        for b_ex in bloques_extra:
+            turno_ico = "🌅" if item["es_manana"] else "🌇"
+            nota_alm = ""
+            if incluir_extra_docente and alm_dif:
+                if b == b_alm_b:
+                    nota_alm = " _(🍽️ Alm. Bás / Media)_"
+                elif b == b_alm_m:
+                    nota_alm = " _(🍽️ Alm. Med / Bás)_"
+                elif b_solo_m is not None and b == b_solo_m:
+                    nota_alm = " _(Solo Media)_"
             cols = st.columns([2.2] + [1] * len(DIAS_SEMANA))
-            cols[0].write(f"📝 **Bloque {b_ex}** _(Post-clases)_")
+            cols[0].write(f"{turno_ico} **Bloque {b}**{suf_hora}{nota_alm}")
+
             for d_idx in range(len(DIAS_SEMANA)):
                 permitido = cols[d_idx + 1].checkbox(
-                    "Presente",
-                    value=(d_idx, b_ex) not in bloqueados_actuales,
-                    key=f"{prefix_key}_chk_{entity_id}_{d_idx}_{b_ex}",
+                    "Permitido",
+                    value=(d_idx, b) not in bloqueados_actuales,
+                    key=f"{prefix_key}_chk_{entity_id}_{d_idx}_{b}",
                     label_visibility="collapsed",
                 )
                 if permitido:
-                    hab_extra_count += 1
+                    habilitados_count += 1
                 else:
-                    nuevos_bloqueados.append((d_idx, b_ex))
+                    nuevos_bloqueados.append((d_idx, b))
 
-    total_posibles = len(DIAS_SEMANA) * len(bloques_clase_editables)
-    extra_txt = (
-        f" · Post-clases activos: **{hab_extra_count}**/{len(DIAS_SEMANA) * len(bloques_extra)}"
-        if bloques_extra
-        else ""
-    )
-    c_info, c_btn = st.columns([3, 1.5])
-    c_info.info(
-        f"Bloques de clase habilitados: **{habilitados_count}** de {total_posibles}{extra_txt} "
-        f"(bloqueados: **{len(nuevos_bloqueados)}**)."
-    )
-    if c_btn.button("💾 Guardar matriz", type="primary", key=f"{prefix_key}_save_{entity_id}", use_container_width=True):
-        on_save_callback(entity_id, nuevos_bloqueados)
-        st.success("Matriz guardada.")
-        st.rerun()
+        hab_extra_count = 0
+        if bloques_extra:
+            st.markdown(
+                f"<div style='background:#EDF5FC; border-left:4px solid {SEG_AZUL}; "
+                f"padding:4px 10px; border-radius:4px; font-size:0.82rem; color:{SEG_AZUL}; margin:8px 0 4px 0;'>"
+                f"📝 <strong>Bloques post-clases / No lectivos (solo docentes — salida más tarde)</strong></div>",
+                unsafe_allow_html=True,
+            )
+            for b_ex in bloques_extra:
+                cols = st.columns([2.2] + [1] * len(DIAS_SEMANA))
+                cols[0].write(f"📝 **Bloque {b_ex}** _(Post-clases)_")
+                for d_idx in range(len(DIAS_SEMANA)):
+                    permitido = cols[d_idx + 1].checkbox(
+                        "Presente",
+                        value=(d_idx, b_ex) not in bloqueados_actuales,
+                        key=f"{prefix_key}_chk_{entity_id}_{d_idx}_{b_ex}",
+                        label_visibility="collapsed",
+                    )
+                    if permitido:
+                        hab_extra_count += 1
+                    else:
+                        nuevos_bloqueados.append((d_idx, b_ex))
+
+        total_posibles = len(DIAS_SEMANA) * len(bloques_clase_editables)
+        extra_txt = (
+            f" · Post-clases activos: **{hab_extra_count}**/{len(DIAS_SEMANA) * len(bloques_extra)}"
+            if bloques_extra
+            else ""
+        )
+        st.caption(
+            f"Bloques de clase habilitados: **{habilitados_count}** de {total_posibles}{extra_txt} "
+            f"(bloqueados: **{len(nuevos_bloqueados)}**). Marca o desmarca todos los que quieras y guarda de una sola vez."
+        )
+        alcance_copia = "Solo este curso"
+        if cursos_para_aplicar:
+            c_alc, c_btn = st.columns([2.2, 1.5])
+            alcance_copia = c_alc.selectbox(
+                "Aplicar esta matriz al guardar a:",
+                options=[
+                    "Solo este curso",
+                    "Todos los cursos de Básica",
+                    "Todos los cursos de Media",
+                    "Todos los cursos del colegio",
+                ],
+                key=f"{prefix_key}_alc_{entity_id}",
+            )
+            c_btn.markdown("<div style='height:28px'></div>", unsafe_allow_html=True)
+            submit_mat = c_btn.form_submit_button("💾 Guardar matriz", type="primary", use_container_width=True)
+        else:
+            submit_mat = st.form_submit_button("💾 Guardar matriz", type="primary", use_container_width=True)
+
+        if submit_mat:
+            if cursos_para_aplicar and alcance_copia != "Solo este curso":
+                if alcance_copia == "Todos los cursos de Básica":
+                    destinos = [c["id"] for c in cursos_para_aplicar if _es_curso_basica(c)]
+                elif alcance_copia == "Todos los cursos de Media":
+                    destinos = [c["id"] for c in cursos_para_aplicar if _es_curso_media(c)]
+                else:
+                    destinos = [c["id"] for c in cursos_para_aplicar]
+                for cid_dest in destinos:
+                    on_save_callback(cid_dest, nuevos_bloqueados)
+                st.success(f"Matriz guardada en {len(destinos)} curso(s) a la vez.")
+            else:
+                on_save_callback(entity_id, nuevos_bloqueados)
+                st.success("Matriz guardada.")
+            st.rerun()
 
     return habilitados_count
 
@@ -721,13 +752,17 @@ indisp_all = obtener_indisponibilidades()
 jornadas_profesores_all = obtener_jornada_profesor()
 cursos_profesor_all = obtener_cursos_profesor()
 curso_id_to_nom = {c["id"]: c["nombre"] for c in cursos}
-matriz_disponibles = construir_matriz_disponibles_reemplazos(
-    profesores=profesores,
-    horario=horario_actual,
-    horario_electivos=horario_electivos_actual,
-    indisponibilidades=indisp_all,
-    jornadas_profesores=jornadas_profesores_all,
-    info_jornada=info_jornada,
+matriz_disponibles = (
+    construir_matriz_disponibles_reemplazos(
+        profesores=profesores,
+        horario=horario_actual,
+        horario_electivos=horario_electivos_actual,
+        indisponibilidades=indisp_all,
+        jornadas_profesores=jornadas_profesores_all,
+        info_jornada=info_jornada,
+    )
+    if (horario_actual or horario_electivos_actual)
+    else {}
 )
 
 # --- Sidebar institucional ---
@@ -1089,6 +1124,39 @@ with tab_admin:
             if not cursos:
                 st.info("Crea tu primer curso a la izquierda para configurar su matriz horaria y asignaturas.")
             else:
+                with st.expander("⚡ Edición masiva de ciclos (guardar todos los cursos de una sola vez)", expanded=False):
+                    with st.form("form_bulk_ciclos_cursos"):
+                        df_cic_bulk = pd.DataFrame(
+                            [
+                                {
+                                    "id": c["id"],
+                                    "Curso": c["nombre"],
+                                    "Ciclo": "Media" if obtener_ciclo_curso(c) == "media" else "Básica",
+                                }
+                                for c in cursos
+                            ]
+                        )
+                        ed_cic_bulk = st.data_editor(
+                            df_cic_bulk,
+                            use_container_width=True,
+                            hide_index=True,
+                            disabled=["Curso"],
+                            column_config={
+                                "id": None,
+                                "Curso": st.column_config.TextColumn("Curso"),
+                                "Ciclo": st.column_config.SelectboxColumn(
+                                    "Ciclo (Básica = 8B/día · Media = 9B/día)",
+                                    options=["Básica", "Media"],
+                                    required=True,
+                                ),
+                            },
+                        )
+                        if st.form_submit_button("💾 Guardar todos los ciclos de una vez", type="primary", use_container_width=True):
+                            for _, row_c in ed_cic_bulk.iterrows():
+                                actualizar_ciclo_curso(int(row_c["id"]), "media" if row_c["Ciclo"] == "Media" else "basica")
+                            st.success(f"Ciclos actualizados para {len(ed_cic_bulk)} curso(s).")
+                            st.rerun()
+
                 curso_map = {c["nombre"]: c for c in cursos}
                 curso_sel_nom = st.selectbox(
                     "Selecciona el curso que quieres configurar:",
@@ -1104,23 +1172,24 @@ with tab_admin:
                 etq_alm_c = "Almuerzo Media" if ciclo_actual_c == "media" else "Almuerzo Básica"
                 b_solo_m_c = info_jornada.get("bloque_solo_media")
                 bloq_oc_c = {b_solo_m_c} if (ciclo_actual_c == "basica" and b_solo_m_c is not None) else None
-                cc_cic1, cc_cic2 = st.columns([2.6, 1.4])
-                nuevo_ciclo_c = cc_cic1.selectbox(
-                    "Ciclo y turno de almuerzo del curso:",
-                    options=["basica", "media"],
-                    index=0 if ciclo_actual_c == "basica" else 1,
-                    format_func=lambda k: (
-                        "Básica (2B · R · 2B · R · 2B · Almuerzo · 2B — 8 bloques/día)"
-                        if k == "basica"
-                        else "Media (2B · R · 2B · R · 3B · Almuerzo · 2B — 9 bloques/día)"
-                    ),
-                    key=f"ciclo_curso_{cid}",
-                )
-                cc_cic2.markdown("<div style='height:28px'></div>", unsafe_allow_html=True)
-                if cc_cic2.button("💾 Guardar ciclo", key=f"sav_ciclo_{cid}", use_container_width=True):
-                    actualizar_ciclo_curso(cid, nuevo_ciclo_c)
-                    st.success("Ciclo del curso actualizado.")
-                    st.rerun()
+                with st.form(f"form_ciclo_curso_{cid}"):
+                    cc_cic1, cc_cic2 = st.columns([2.6, 1.4])
+                    nuevo_ciclo_c = cc_cic1.selectbox(
+                        "Ciclo y turno de almuerzo del curso:",
+                        options=["basica", "media"],
+                        index=0 if ciclo_actual_c == "basica" else 1,
+                        format_func=lambda k: (
+                            "Básica (2B · R · 2B · R · 2B · Almuerzo · 2B — 8 bloques/día)"
+                            if k == "basica"
+                            else "Media (2B · R · 2B · R · 3B · Almuerzo · 2B — 9 bloques/día)"
+                        ),
+                        key=f"ciclo_curso_{cid}",
+                    )
+                    cc_cic2.markdown("<div style='height:28px'></div>", unsafe_allow_html=True)
+                    if cc_cic2.form_submit_button("💾 Guardar ciclo", use_container_width=True):
+                        actualizar_ciclo_curso(cid, nuevo_ciclo_c)
+                        st.success("Ciclo del curso actualizado.")
+                        st.rerun()
 
                 bloq_curso_actual = {(d, b) for (c_id, d, b) in bloqueos_cursos_all if c_id == cid}
                 habilitados_curso = render_matriz_disponibilidad(
@@ -1129,10 +1198,11 @@ with tab_admin:
                     bloqueados_actuales=bloq_curso_actual,
                     info_jornada=info_jornada,
                     on_save_callback=guardar_bloqueos_curso,
-                    titulo_ayuda="Marca los bloques donde este curso SÍ tiene clases. Desmarca para bloquear (ej. salida anticipada los viernes).",
+                    titulo_ayuda="Marca los bloques donde este curso SÍ tiene clases. Desmarca todos los que necesites (sin esperas) y guarda una sola vez — incluso puedes aplicar la misma matriz a toda Básica, toda Media o todo el colegio.",
                     bloque_almuerzo=b_alm_c,
                     etiqueta_almuerzo=etq_alm_c,
                     bloques_ocultos=bloq_oc_c,
+                    cursos_para_aplicar=cursos,
                 )
 
                 st.divider()
