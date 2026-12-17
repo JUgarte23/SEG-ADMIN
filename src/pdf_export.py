@@ -99,10 +99,11 @@ def _tabla_horario(
     ancho: float,
     styles: Dict,
     es_disponibilidad: bool = False,
+    incluir_extra_docente: bool = False,
 ) -> Table:
     """
     matriz_celdas[dia_idx][bloque] = (texto_celda, tipo_celda)
-    tipo_celda in {'normal', 'electivo', 'bloqueado', 'vacio', 'disponible'}
+    tipo_celda in {'normal', 'electivo', 'bloqueado', 'vacio', 'disponible', 'no_lectivo'}
     """
     col_hora = 3.2 * cm
     col_dia = (ancho - col_hora) / len(DIAS_SEMANA)
@@ -160,6 +161,23 @@ def _tabla_horario(
                 fila.append(Paragraph(escape(txt).replace("\n", "<br/>"), styles["celda"]))
         data.append(fila)
         row_idx += 1
+
+    if incluir_extra_docente:
+        for b_ex in info_jornada.get("bloques_extra_docente", []):
+            lbl_ex = f"<b>Bloque {b_ex}</b><br/>Post-clases"
+            fila = [Paragraph(lbl_ex, styles["hora"])]
+            for d_idx in range(len(DIAS_SEMANA)):
+                txt, tipo_c = matriz_celdas.get(d_idx, {}).get(b_ex, ("", "vacio"))
+                if tipo_c == "bloqueado":
+                    fila.append(Paragraph("Fuera de jornada", styles["bloq"]))
+                    comandos_estilo.append(("BACKGROUND", (d_idx + 1, row_idx), (d_idx + 1, row_idx), C_BG_BLOQ))
+                elif tipo_c == "no_lectivo":
+                    fila.append(Paragraph(escape(txt), styles["celda"]))
+                    comandos_estilo.append(("BACKGROUND", (d_idx + 1, row_idx), (d_idx + 1, row_idx), colors.HexColor("#EDF5FC")))
+                else:
+                    fila.append(Paragraph(escape(txt), styles["celda"]))
+            data.append(fila)
+            row_idx += 1
 
     tabla = Table(data, colWidths=col_widths, repeatRows=1)
     tabla.setStyle(TableStyle(comandos_estilo))
@@ -398,13 +416,25 @@ def generar_pdf_entregable(
                     bl = jd.get("bloque_llegada", 1)
                     bs = jd.get("bloque_salida", 8)
                     partes_j.append(f"<b>{d_nom[:3]}:</b> B{bl}-B{bs}")
+            # Completar bloques post-clases / no lectivos para este docente
+            for b_ex in info_jornada.get("bloques_extra_docente", []):
+                for d_idx in range(len(DIAS_SEMANA)):
+                    if (d_idx, b_ex) in bloq_p:
+                        matriz[d_idx][b_ex] = ("Fuera de jornada", "bloqueado")
+                    else:
+                        jd = j_prof.get(d_idx)
+                        if jd is not None and (not jd.get("asiste", True) or b_ex > int(jd.get("bloque_salida", 99)) or b_ex < int(jd.get("bloque_llegada", 1))):
+                            matriz[d_idx][b_ex] = ("Fuera de jornada", "bloqueado")
+                        else:
+                            matriz[d_idx][b_ex] = ("No lectivo / En colegio", "no_lectivo")
+
             story.append(
                 Paragraph(
                     "<b>Jornada de llegada y salida:</b> " + "  |  ".join(partes_j),
                     styles["info_bar"],
                 )
             )
-            story.append(_tabla_horario(matriz, info_jornada, ancho, styles))
+            story.append(_tabla_horario(matriz, info_jornada, ancho, styles, incluir_extra_docente=True))
 
     # 3. Horario de Docentes Disponibles para Reemplazos
     if incluir_disponibles:

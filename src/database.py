@@ -85,6 +85,11 @@ def init_db() -> None:
     with get_connection() as conn:
         conn.executescript(
             """
+            CREATE TABLE IF NOT EXISTS configuracion (
+                clave TEXT PRIMARY KEY,
+                valor TEXT NOT NULL
+            );
+
             CREATE TABLE IF NOT EXISTS jornada_bloques (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 orden INTEGER NOT NULL,
@@ -386,10 +391,15 @@ def cargar_datos_ejemplo() -> None:
                     (curso_ids[c_nom], 4, b),
                 )
 
-        # Ejemplo jornada de llegada/salida por día (en bloques genéricos) para cada docente
+        # 3 bloques post-clases por defecto para trabajo no lectivo / salida más tarde de docentes (B9, B10, B11)
+        conn.execute(
+            "INSERT OR REPLACE INTO configuracion (clave, valor) VALUES ('bloques_extra_docente', '3')"
+        )
+
+        # Ejemplo jornada de llegada/salida por día (en bloques genéricos, incluyendo post-clases)
         for p_nom, pid in prof_ids.items():
             for d_idx in range(len(DIAS_SEMANA)):
-                b_sal = 6 if (p_nom == "Camila Rojas" and d_idx == 4) else 8
+                b_sal = 6 if (p_nom == "Camila Rojas" and d_idx == 4) else 10
                 conn.execute(
                     """
                     INSERT INTO jornada_profesor (
@@ -398,13 +408,12 @@ def cargar_datos_ejemplo() -> None:
                     """,
                     (pid, d_idx, b_sal),
                 )
-
-        # Ejemplo indisponibilidad docente
-        for b in [7, 8]:
-            conn.execute(
-                "INSERT INTO indisponibilidad_profesor (profesor_id, dia, bloque) VALUES (?, ?, ?)",
-                (prof_ids["Camila Rojas"], 4, b),
-            )
+                # Bloquear bloques posteriores a la salida (ej. B11)
+                for b_extra in range(b_sal + 1, 12):
+                    conn.execute(
+                        "INSERT OR IGNORE INTO indisponibilidad_profesor (profesor_id, dia, bloque) VALUES (?, ?, ?)",
+                        (pid, d_idx, b_extra),
+                    )
 
         # Ejemplo cursos semi-asignados por docente (ej. Matemática Básica vs. Matemática Media)
         cursos_semi_ejemplo = {
@@ -565,6 +574,29 @@ def limpiar_horas_jornada() -> None:
         conn.execute("UPDATE jornada_bloques SET hora_inicio = '', hora_fin = ''")
 
 
+def obtener_bloques_extra_docente() -> int:
+    """Cantidad de bloques adicionales post-clases para docentes (trabajo no lectivo / salida más tarde)."""
+    with get_connection() as conn:
+        row = conn.execute(
+            "SELECT valor FROM configuracion WHERE clave = 'bloques_extra_docente'"
+        ).fetchone()
+    if not row:
+        return 3
+    try:
+        return max(0, min(10, int(row["valor"])))
+    except Exception:
+        return 3
+
+
+def guardar_bloques_extra_docente(cantidad: int) -> None:
+    val = max(0, min(10, int(cantidad)))
+    with get_connection() as conn:
+        conn.execute(
+            "INSERT OR REPLACE INTO configuracion (clave, valor) VALUES ('bloques_extra_docente', ?)",
+            (str(val),),
+        )
+
+
 def obtener_info_bloques_clase() -> Dict:
     jornada = listar_jornada()
     bloques = []
@@ -586,9 +618,17 @@ def obtener_info_bloques_clase() -> Dict:
                 pares_sin_pausa.append((prev_item["numero_bloque"], b))
         prev_item = item
 
+    n_extra = obtener_bloques_extra_docente()
+    max_b = max(bloques) if bloques else 0
+    bloques_extra = [max_b + i for i in range(1, n_extra + 1)]
+    bloques_todos_docente = bloques + bloques_extra
+
     return {
         "jornada": jornada,
         "bloques": bloques,
+        "bloques_extra_docente": bloques_extra,
+        "bloques_todos_docente": bloques_todos_docente,
+        "num_bloques_extra_docente": n_extra,
         "horarios": horarios,
         "bloques_manana": bloques_manana,
         "pares_consecutivos_sin_pausa": pares_sin_pausa,
@@ -911,10 +951,10 @@ def guardar_jornada_profesor(profesor_id: int, filas_dias: List[Dict]) -> None:
 def aplicar_jornada_a_matriz_profesor(
     profesor_id: int, filas_dias: List[Dict], info_jornada: Dict
 ) -> int:
-    """Guarda llegada/salida por bloque y bloquea automáticamente los bloques fuera de esa jornada."""
+    """Guarda llegada/salida por bloque y bloquea automáticamente los bloques fuera de esa jornada (incluyendo post-clases)."""
     guardar_jornada_profesor(profesor_id, filas_dias)
     mapa_dias = {int(f["dia"]): f for f in filas_dias}
-    bloques = info_jornada.get("bloques", [])
+    bloques = info_jornada.get("bloques_todos_docente") or info_jornada.get("bloques", [])
     bloqueados = []
     for b in bloques:
         for d_idx in range(len(DIAS_SEMANA)):

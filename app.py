@@ -35,6 +35,7 @@ from src.database import (
     eliminar_electivo,
     eliminar_profesor,
     eliminar_regla,
+    guardar_bloques_extra_docente,
     guardar_bloqueos_curso,
     guardar_carga_academica,
     guardar_cursos_profesor,
@@ -250,15 +251,19 @@ def render_matriz_disponibilidad(
     info_jornada: dict,
     on_save_callback,
     titulo_ayuda: str,
+    incluir_extra_docente: bool = False,
 ) -> int:
     """
     Componente reutilizable de matriz Días × Bloques (para Cursos y Docentes).
     Casilla marcada = ✅ PERMITIDO / DISPONIBLE; desmarcada = 🚫 BLOQUEADO.
+    Retorna la cantidad de bloques DE CLASE habilitados.
     """
     st.caption(titulo_ayuda)
     bloques_clase = info_jornada["bloques"]
+    bloques_extra = info_jornada.get("bloques_extra_docente", []) if incluir_extra_docente else []
+    bloques_todos = bloques_clase + bloques_extra
     bloques_manana = info_jornada["bloques_manana"]
-    bloques_tarde = [b for b in bloques_clase if b not in bloques_manana]
+    bloques_tarde = [b for b in bloques_todos if b not in bloques_manana]
 
     # Botones rápidos de preset
     b_all, b_v_tarde, b_solo_m, b_none = st.columns(4)
@@ -276,7 +281,7 @@ def render_matriz_disponibilidad(
         on_save_callback(entity_id, nuevos)
         st.rerun()
     if b_none.button("🧹 Bloquear todos", key=f"{prefix_key}_none_{entity_id}", use_container_width=True):
-        nuevos = [(d, b) for d in range(len(DIAS_SEMANA)) for b in bloques_clase]
+        nuevos = [(d, b) for d in range(len(DIAS_SEMANA)) for b in bloques_todos]
         on_save_callback(entity_id, nuevos)
         st.rerun()
 
@@ -322,10 +327,38 @@ def render_matriz_disponibilidad(
             else:
                 nuevos_bloqueados.append((d_idx, b))
 
+    hab_extra_count = 0
+    if bloques_extra:
+        st.markdown(
+            f"<div style='background:#EDF5FC; border-left:4px solid {SEG_AZUL}; "
+            f"padding:4px 10px; border-radius:4px; font-size:0.82rem; color:{SEG_AZUL}; margin:8px 0 4px 0;'>"
+            f"📝 <strong>Bloques post-clases / No lectivos (solo docentes — salida más tarde)</strong></div>",
+            unsafe_allow_html=True,
+        )
+        for b_ex in bloques_extra:
+            cols = st.columns([2.2] + [1] * len(DIAS_SEMANA))
+            cols[0].write(f"📝 **Bloque {b_ex}** _(Post-clases)_")
+            for d_idx in range(len(DIAS_SEMANA)):
+                permitido = cols[d_idx + 1].checkbox(
+                    "Presente",
+                    value=(d_idx, b_ex) not in bloqueados_actuales,
+                    key=f"{prefix_key}_chk_{entity_id}_{d_idx}_{b_ex}",
+                    label_visibility="collapsed",
+                )
+                if permitido:
+                    hab_extra_count += 1
+                else:
+                    nuevos_bloqueados.append((d_idx, b_ex))
+
     total_posibles = len(DIAS_SEMANA) * len(bloques_clase)
+    extra_txt = (
+        f" · Post-clases activos: **{hab_extra_count}**/{len(DIAS_SEMANA) * len(bloques_extra)}"
+        if bloques_extra
+        else ""
+    )
     c_info, c_btn = st.columns([3, 1.5])
     c_info.info(
-        f"Bloques habilitados: **{habilitados_count}** de {total_posibles} "
+        f"Bloques de clase habilitados: **{habilitados_count}** de {total_posibles}{extra_txt} "
         f"(bloqueados: **{len(nuevos_bloqueados)}**)."
     )
     if c_btn.button("💾 Guardar matriz", type="primary", key=f"{prefix_key}_save_{entity_id}", use_container_width=True):
@@ -344,6 +377,7 @@ def construir_grilla_horario(
     modo: str,
     bloqueados_set: set = None,
     horario_electivos: list = None,
+    jornada_prof: dict = None,
 ) -> pd.DataFrame:
     bloques_clase = info_jornada["bloques"]
     matriz = {dia: {b: "" for b in bloques_clase} for dia in DIAS_SEMANA}
@@ -400,6 +434,23 @@ def construir_grilla_horario(
             for dia_nom in DIAS_SEMANA:
                 fila[dia_nom] = etiqueta
         filas.append(fila)
+
+    if modo == "profesor":
+        for b_ex in info_jornada.get("bloques_extra_docente", []):
+            fila = {"Horario": f"Bloque {b_ex} · Post-clases"}
+            for d_idx, dia_nom in enumerate(DIAS_SEMANA):
+                if bloqueados_set and (d_idx, b_ex) in bloqueados_set:
+                    fila[dia_nom] = "🚫 Fuera de jornada"
+                elif jornada_prof and d_idx in jornada_prof:
+                    jd = jornada_prof[d_idx]
+                    if not jd.get("asiste", True) or b_ex > int(jd.get("bloque_salida", 99)) or b_ex < int(jd.get("bloque_llegada", 1)):
+                        fila[dia_nom] = "🚫 Fuera de jornada"
+                    else:
+                        fila[dia_nom] = "📝 No lectivo / En colegio"
+                else:
+                    fila[dia_nom] = "📝 No lectivo / En colegio"
+            filas.append(fila)
+
     return pd.DataFrame(filas)
 
 
@@ -417,6 +468,8 @@ def estilizar_grilla_horario(df: pd.DataFrame):
                 estilos.append("background-color: #F3F4F6; color: #9CA3AF;")
             elif sval.startswith("🔀"):
                 estilos.append("background-color: #F4ECF7; color: #5B2466; font-weight: 600;")
+            elif sval.startswith("📝"):
+                estilos.append("background-color: #EDF5FC; color: #074891; font-weight: 500;")
             else:
                 estilos.append("")
         return estilos
@@ -463,6 +516,7 @@ def exportar_horarios_excel(
     indisp_all: list,
     horario_electivos: list = None,
     matriz_disponibles: dict = None,
+    jornadas_profesores_all: dict = None,
 ) -> bytes:
     output = BytesIO()
     with pd.ExcelWriter(output, engine="openpyxl") as writer:
@@ -474,8 +528,9 @@ def exportar_horarios_excel(
             df.to_excel(writer, sheet_name=c["nombre"][:31], index=False)
         for p in profesores:
             bloq_p = {(d, b) for (pid, d, b) in indisp_all if pid == p["id"]}
+            j_p = (jornadas_profesores_all or {}).get(p["id"], {})
             df = construir_grilla_horario(
-                horario, info_jornada, "profesor_id", p["id"], "profesor", bloq_p, horario_electivos
+                horario, info_jornada, "profesor_id", p["id"], "profesor", bloq_p, horario_electivos, j_p
             )
             df.to_excel(writer, sheet_name=f"Prof {p['nombre']}"[:31], index=False)
         if matriz_disponibles is not None:
@@ -1245,14 +1300,22 @@ with tab_admin:
                             eliminar_profesor(pid)
                             st.rerun()
 
-                bloques_disp_p = info_jornada["bloques"] or [1, 2, 3, 4, 5, 6, 7, 8]
+                bloques_clase_set = set(info_jornada["bloques"])
+                bloques_disp_p = info_jornada.get("bloques_todos_docente") or info_jornada["bloques"] or [1, 2, 3, 4, 5, 6, 7, 8]
                 b_min_p, b_max_p = min(bloques_disp_p), max(bloques_disp_p)
-                opciones_b_str = [f"B{b}" for b in bloques_disp_p]
+
+                def _lbl_bloque_doc(b_num: int) -> str:
+                    return f"B{b_num}" if b_num in bloques_clase_set else f"B{b_num} (Post-clases)"
+
+                def _parse_bloque_doc(txt: str) -> int:
+                    return int(str(txt).split()[0].replace("B", ""))
+
+                opciones_b_str = [_lbl_bloque_doc(b) for b in bloques_disp_p]
 
                 st.markdown(f"### Bloque de llegada y salida por día — **{p_sel_nom}**")
                 st.caption(
-                    "Define desde qué bloque llega y hasta qué bloque se queda cada día (formato genérico sin horas fijas). "
-                    "Se usa en la guía de **Docentes Disponibles (Reemplazos)** y puedes aplicarlo a su matriz con un clic."
+                    "Define desde qué bloque llega y hasta qué bloque se queda cada día, incluyendo **bloques post-clases / no lectivos** "
+                    "(puedes ajustar cuántos bloques extra existen en **⏰ 5) Jornada y Recreos**)."
                 )
                 j_actual_p = jornadas_profesores_all.get(pid, {})
                 filas_j_p = []
@@ -1269,8 +1332,8 @@ with tab_admin:
                             "dia_idx": d_idx,
                             "Día": d_nom,
                             "Asiste": bool(jd.get("asiste", True)),
-                            "Llega (Bloque)": f"B{bl_val}",
-                            "Se va (Bloque)": f"B{bs_val}",
+                            "Llega (Bloque)": _lbl_bloque_doc(bl_val),
+                            "Se va (Bloque)": _lbl_bloque_doc(bs_val),
                         }
                     )
                 edited_jp = st.data_editor(
@@ -1297,8 +1360,8 @@ with tab_admin:
                         {
                             "dia": int(r["dia_idx"]),
                             "asiste": bool(r["Asiste"]),
-                            "bloque_llegada": int(str(r["Llega (Bloque)"]).replace("B", "")),
-                            "bloque_salida": int(str(r["Se va (Bloque)"]).replace("B", "")),
+                            "bloque_llegada": _parse_bloque_doc(r["Llega (Bloque)"]),
+                            "bloque_salida": _parse_bloque_doc(r["Se va (Bloque)"]),
                         }
                         for _, r in edited_jp.iterrows()
                     ]
@@ -1315,8 +1378,8 @@ with tab_admin:
                         {
                             "dia": int(r["dia_idx"]),
                             "asiste": bool(r["Asiste"]),
-                            "bloque_llegada": int(str(r["Llega (Bloque)"]).replace("B", "")),
-                            "bloque_salida": int(str(r["Se va (Bloque)"]).replace("B", "")),
+                            "bloque_llegada": _parse_bloque_doc(r["Llega (Bloque)"]),
+                            "bloque_salida": _parse_bloque_doc(r["Se va (Bloque)"]),
                         }
                         for _, r in edited_jp.iterrows()
                     ]
@@ -1333,12 +1396,13 @@ with tab_admin:
                     bloqueados_actuales=bloq_prof_actual,
                     info_jornada=info_jornada,
                     on_save_callback=guardar_indisponibilidades_profesor,
-                    titulo_ayuda="Marca los bloques donde este docente SÍ puede hacer clases. Desmarca para bloquear.",
+                    titulo_ayuda="Marca los bloques de clase donde SÍ puede dictar y los bloques post-clases en los que sigue trabajando en el colegio.",
+                    incluir_extra_docente=True,
                 )
                 asig_p = horas_asignadas_map[pid]
                 if asig_p > hab_prof:
                     st.error(
-                        f"⚠️ {p_sel_nom} tiene **{asig_p} horas** asignadas en cursos, pero solo **{hab_prof} bloques habilitados**."
+                        f"⚠️ {p_sel_nom} tiene **{asig_p} horas** asignadas en cursos, pero solo **{hab_prof} bloques de clase habilitados**."
                     )
 
     # --------------------------------------------------------------------------
@@ -1390,6 +1454,31 @@ with tab_admin:
             limpiar_horas_jornada()
             st.success("Horas eliminadas. La jornada quedó en modo genérico por bloques.")
             st.rerun()
+
+        st.divider()
+        st.subheader("📝 Bloques adicionales post-clases para docentes (trabajo no lectivo)")
+        st.write(
+            "Los docentes suelen quedarse más tarde que los estudiantes para planificación, reuniones u horas no lectivas. "
+            "Define cuántos bloques extra después del último bloque de clase aparecen en la **jornada de llegada/salida, matriz y PDF de docentes** "
+            "(no se asignan clases de cursos en estos bloques)."
+        )
+        ex1, ex2 = st.columns([2, 1.5])
+        n_extra_actual = info_jornada.get("num_bloques_extra_docente", 3)
+        nuevo_n_extra = ex1.number_input(
+            "Cantidad de bloques post-clases para docentes",
+            min_value=0,
+            max_value=10,
+            value=int(n_extra_actual),
+            step=1,
+        )
+        ex2.markdown("<div style='height:28px'></div>", unsafe_allow_html=True)
+        if ex2.button("💾 Guardar bloques extra docentes", type="primary", use_container_width=True):
+            guardar_bloques_extra_docente(int(nuevo_n_extra))
+            st.success(f"Configurados {int(nuevo_n_extra)} bloque(s) post-clases para docentes.")
+            st.rerun()
+        if info_jornada.get("bloques_extra_docente"):
+            lista_ex = ", ".join(f"Bloque {b}" for b in info_jornada["bloques_extra_docente"])
+            st.caption(f"Bloques post-clases activos actualmente: **{lista_ex}**.")
 
 # ==============================================================================
 # TAB 2: GENERAR HORARIOS (OR-TOOLS CP-SAT)
@@ -1508,13 +1597,13 @@ with tab_horarios:
 
                 bloq_p = {(d, b) for (p_id, d, b) in indisp_all if p_id == pid}
                 df_grid = construir_grilla_horario(
-                    horario_actual, info_jornada, "profesor_id", pid, "profesor", bloq_p, horario_electivos_actual
+                    horario_actual, info_jornada, "profesor_id", pid, "profesor", bloq_p, horario_electivos_actual, j_p
                 )
                 st.dataframe(
                     estilizar_grilla_horario(df_grid),
                     use_container_width=True,
                     hide_index=True,
-                    height=440,
+                    height=520,
                 )
             else:
                 st.caption(
@@ -1709,6 +1798,7 @@ with tab_horarios:
                 indisp_all,
                 horario_electivos_actual,
                 matriz_disponibles,
+                jornadas_profesores_all,
             )
             col_xls.download_button(
                 label="📊 Descargar Excel completo (.xlsx)",
