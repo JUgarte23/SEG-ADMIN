@@ -19,6 +19,7 @@ def validar_factibilidad_previa(
     indisponibilidades: Set[Tuple[int, int, int]],
     bloqueos_curso: Set[Tuple[int, int, int]],
     bloques: List[int],
+    electivos: Optional[List[Dict]] = None,
 ) -> List[str]:
     """Detecta problemas obvios antes de correr el solver para dar mensajes claros."""
     errores = []
@@ -40,18 +41,50 @@ def validar_factibilidad_previa(
         nombre_curso[c["curso_id"]] = c["curso_nombre"]
         nombre_profe[c["profesor_id"]] = c["profesor_nombre"]
 
+    for el in (electivos or []):
+        h_el = int(el.get("horas_semanales", 0))
+        if h_el <= 0:
+            continue
+        cursos_el = el.get("cursos", [])
+        docentes_el = el.get("docentes", [])
+        if not cursos_el or not docentes_el:
+            continue
+
+        for c in cursos_el:
+            horas_por_curso[c["curso_id"]] += h_el
+            nombre_curso[c["curso_id"]] = c["curso_nombre"]
+        for p in docentes_el:
+            pid = p["profesor_id"]
+            horas_por_profe[pid] += h_el
+            max_dia_profe[pid] = p.get("max_horas_dia", 6)
+            tope_sala_profe[pid] = p.get("horas_en_sala", 40)
+            nombre_profe[pid] = p["profesor_nombre"]
+
+        # Verificar bloques disponibles en común entre todos los cursos y docentes del electivo
+        bloques_comunes = 0
+        for d in range(len(DIAS_SEMANA)):
+            for b in bloques:
+                curso_bloq = any((c["curso_id"], d, b) in bloqueos_curso for c in cursos_el)
+                prof_bloq = any((p["profesor_id"], d, b) in indisponibilidades for p in docentes_el)
+                if not curso_bloq and not prof_bloq:
+                    bloques_comunes += 1
+        if h_el > bloques_comunes:
+            errores.append(
+                f"El electivo '{el['nombre']}' requiere {h_el} bloques semanales, pero sus cursos y docentes solo coinciden en {bloques_comunes} bloques disponibles en común."
+            )
+
     for cid, h in horas_por_curso.items():
         bloq_c = sum(1 for (c_id, _, b) in bloqueos_curso if c_id == cid and b in bloques_set)
         disp_c = total_bloques_semana - bloq_c
         if h > disp_c:
             errores.append(
-                f"El curso {nombre_curso[cid]} tiene {h} horas asignadas, pero solo tiene {disp_c} bloques habilitados en su matriz semanal."
+                f"El curso {nombre_curso[cid]} tiene {h} horas asignadas (incluyendo electivos), pero solo tiene {disp_c} bloques habilitados en su matriz semanal."
             )
 
     for pid, h in horas_por_profe.items():
         if h > tope_sala_profe[pid]:
             errores.append(
-                f"{nombre_profe[pid]} tiene {h} horas en sala asignadas, superando su tope contractual de {tope_sala_profe[pid]} horas en sala."
+                f"{nombre_profe[pid]} tiene {h} horas en sala asignadas (incluyendo electivos), superando su tope contractual de {tope_sala_profe[pid]} horas en sala."
             )
         bloqueados = sum(
             1 for (p, _, b) in indisponibilidades if p == pid and b in bloques_set
@@ -59,7 +92,7 @@ def validar_factibilidad_previa(
         disponibles = total_bloques_semana - bloqueados
         if h > disponibles:
             errores.append(
-                f"{nombre_profe[pid]} tiene {h} horas asignadas, pero solo {disponibles} bloques habilitados en su matriz docente."
+                f"{nombre_profe[pid]} tiene {h} horas asignadas (incluyendo electivos), pero solo {disponibles} bloques habilitados en su matriz docente."
             )
         capacidad_max_diaria = max_dia_profe[pid] * len(DIAS_SEMANA)
         if h > capacidad_max_diaria:
@@ -73,16 +106,22 @@ def validar_factibilidad_previa(
 def _aplicar_reglas_personalizadas(
     model: cp_model.CpModel,
     x: Dict,
+    y: Dict,
     objetivo: List,
     cargas: List[Dict],
+    electivos: List[Dict],
     reglas: List[Dict],
     bloques: List[int],
     cargas_por_profesor: Dict[int, List[Dict]],
+    electivos_por_profesor: Dict[int, List[Dict]],
 ) -> List[str]:
     avisos = []
     dias_todos = list(range(len(DIAS_SEMANA)))
     bloques_set = set(bloques)
     prof_nombre_a_id = {c["profesor_nombre"].lower(): c["profesor_id"] for c in cargas}
+    for el in electivos:
+        for p in el.get("docentes", []):
+            prof_nombre_a_id[p["profesor_nombre"].lower()] = p["profesor_id"]
 
     for r in reglas:
         tipo = r["tipo_regla"]
@@ -106,6 +145,13 @@ def _aplicar_reglas_personalizadas(
                             model.Add(x[(c["id"], d, b)] == 0)
                         else:
                             objetivo.append(-peso * x[(c["id"], d, b)])
+            for el in electivos_por_profesor.get(pid, []):
+                for d in dias_r:
+                    for b in bloques_r:
+                        if es_dura:
+                            model.Add(y[(el["id"], d, b)] == 0)
+                        else:
+                            objetivo.append(-peso * y[(el["id"], d, b)])
 
         elif tipo == "asignatura_rango_bloques":
             a_nom = (params.get("asignatura") or "").lower()
@@ -157,6 +203,15 @@ def _aplicar_reglas_personalizadas(
                             model.Add(x[(c["id"], d, b)] == 0)
                         else:
                             objetivo.append(-peso * x[(c["id"], d, b)])
+            if not a_nom:
+                for el in electivos:
+                    if any(cu["curso_nombre"].lower() == c_nom for cu in el["cursos"]):
+                        for d in dias_r:
+                            for b in bloques:
+                                if es_dura:
+                                    model.Add(y[(el["id"], d, b)] == 0)
+                                else:
+                                    objetivo.append(-peso * y[(el["id"], d, b)])
 
         elif tipo == "bloque_fijo":
             c_nom = (params.get("curso") or "").lower()
@@ -180,8 +235,12 @@ def _aplicar_reglas_personalizadas(
             dias_r = [d for d in params.get("dias", dias_todos) if d in dias_todos]
             max_h = int(params.get("max_horas", 4))
             lista_cargas = cargas_por_profesor.get(pid, [])
+            lista_el = electivos_por_profesor.get(pid, [])
             for d in dias_r:
-                suma_dia = sum(x[(c["id"], d, b)] for c in lista_cargas for b in bloques)
+                suma_dia = (
+                    sum(x[(c["id"], d, b)] for c in lista_cargas for b in bloques)
+                    + sum(y[(el["id"], d, b)] for el in lista_el for b in bloques)
+                )
                 if es_dura:
                     model.Add(suma_dia <= max_h)
                 else:
@@ -200,10 +259,17 @@ def _aplicar_reglas_personalizadas(
             for d in dias_r:
                 for b in bloques:
                     v_libre = model.NewBoolVar(f"libre_r{rid}_d{d}_b{b}")
-                    suma_ocup = sum(
-                        x[(c["id"], d, b)]
-                        for pid in pids
-                        for c in cargas_por_profesor.get(pid, [])
+                    suma_ocup = (
+                        sum(
+                            x[(c["id"], d, b)]
+                            for pid in pids
+                            for c in cargas_por_profesor.get(pid, [])
+                        )
+                        + sum(
+                            y[(el["id"], d, b)]
+                            for pid in pids
+                            for el in electivos_por_profesor.get(pid, [])
+                        )
                     )
                     model.Add(suma_ocup == 0).OnlyEnforceIf(v_libre)
                     model.Add(suma_ocup >= 1).OnlyEnforceIf(v_libre.Not())
@@ -224,13 +290,19 @@ def generar_horario_ortools(
     info_jornada: Dict,
     bloqueos_curso: Optional[List[Tuple[int, int, int]]] = None,
     reglas_activas: Optional[List[Dict]] = None,
+    electivos: Optional[List[Dict]] = None,
     factor_prioridad_franja: float = 1.0,
     peso_bloque_doble: int = 6,
     peso_compacto_profesor: int = 3,
     tiempo_limite_seg: int = 15,
 ) -> Dict:
-    if not cargas:
-        return {"ok": False, "mensaje": "No hay carga académica registrada."}
+    electivos_validos = [
+        el
+        for el in (electivos or [])
+        if el.get("cursos") and el.get("docentes") and int(el.get("horas_semanales", 0)) > 0
+    ]
+    if not cargas and not electivos_validos:
+        return {"ok": False, "mensaje": "No hay carga académica ni electivos registrados."}
 
     bloques = info_jornada["bloques"]
     bloques_manana = info_jornada["bloques_manana"]
@@ -243,7 +315,9 @@ def generar_horario_ortools(
     indisp_set = set(indisponibilidades)
     bloq_curso_set = set(bloqueos_curso or [])
 
-    errores_previos = validar_factibilidad_previa(cargas, indisp_set, bloq_curso_set, bloques)
+    errores_previos = validar_factibilidad_previa(
+        cargas, indisp_set, bloq_curso_set, bloques, electivos_validos
+    )
     if errores_previos:
         return {"ok": False, "mensaje": "\n".join(errores_previos)}
 
@@ -251,6 +325,7 @@ def generar_horario_ortools(
     model = cp_model.CpModel()
     dias = range(len(DIAS_SEMANA))
 
+    # Variables para clases regulares: x[(carga_id, d, b)]
     x = {}
     for c in cargas:
         cid = c["id"]
@@ -260,46 +335,101 @@ def generar_horario_ortools(
             for b in bloques:
                 var = model.NewBoolVar(f"x_c{cid}_d{d}_b{b}")
                 x[(cid, d, b)] = var
-                # Bloqueos de matriz docente o matriz de curso
                 if (pid, d, b) in indisp_set or (curso_id, d, b) in bloq_curso_set:
                     model.Add(var == 0)
 
-    # 1. Cumplir exactamente las horas semanales de cada carga
+    # Variables para electivos compartidos: y[(electivo_id, d, b)]
+    # Todos los cursos y docentes del electivo quedan sincronizados en el mismo bloque
+    y = {}
+    for el in electivos_validos:
+        eid = el["id"]
+        c_ids = [c["curso_id"] for c in el["cursos"]]
+        p_ids = [p["profesor_id"] for p in el["docentes"]]
+        for d in dias:
+            for b in bloques:
+                var = model.NewBoolVar(f"y_e{eid}_d{d}_b{b}")
+                y[(eid, d, b)] = var
+                if any((cid, d, b) in bloq_curso_set for cid in c_ids) or any(
+                    (pid, d, b) in indisp_set for pid in p_ids
+                ):
+                    model.Add(var == 0)
+
+    # 1. Cumplir exactamente las horas semanales de cada carga regular y cada electivo
     for c in cargas:
         cid = c["id"]
         model.Add(
             sum(x[(cid, d, b)] for d in dias for b in bloques) == c["horas_semanales"]
         )
+    for el in electivos_validos:
+        eid = el["id"]
+        model.Add(
+            sum(y[(eid, d, b)] for d in dias for b in bloques) == int(el["horas_semanales"])
+        )
 
     cargas_por_curso = defaultdict(list)
     cargas_por_profesor = defaultdict(list)
+    electivos_por_curso = defaultdict(list)
+    electivos_por_profesor = defaultdict(list)
     max_horas_profesor = {}
+    todos_cursos_ids = set()
+    todos_profes_ids = set()
+
     for c in cargas:
         cargas_por_curso[c["curso_id"]].append(c)
         cargas_por_profesor[c["profesor_id"]].append(c)
         max_horas_profesor[c["profesor_id"]] = c["max_horas_dia"]
+        todos_cursos_ids.add(c["curso_id"])
+        todos_profes_ids.add(c["profesor_id"])
 
-    # 2. Cero topes por curso
-    for _curso_id, lista_cargas in cargas_por_curso.items():
+    for el in electivos_validos:
+        for cu in el["cursos"]:
+            electivos_por_curso[cu["curso_id"]].append(el)
+            todos_cursos_ids.add(cu["curso_id"])
+        for pr in el["docentes"]:
+            pid = pr["profesor_id"]
+            electivos_por_profesor[pid].append(el)
+            if pid not in max_horas_profesor:
+                max_horas_profesor[pid] = pr.get("max_horas_dia", 6)
+            todos_profes_ids.add(pid)
+
+    # 2. Cero topes por curso (clases regulares + electivos donde participa)
+    for curso_id in todos_cursos_ids:
+        lista_cargas = cargas_por_curso[curso_id]
+        lista_el = electivos_por_curso[curso_id]
         for d in dias:
             for b in bloques:
-                model.Add(sum(x[(c["id"], d, b)] for c in lista_cargas) <= 1)
+                model.Add(
+                    sum(x[(c["id"], d, b)] for c in lista_cargas)
+                    + sum(y[(el["id"], d, b)] for el in lista_el)
+                    <= 1
+                )
 
-    # 3. Cero topes por profesor y tope máximo diario en sala
-    for prof_id, lista_cargas in cargas_por_profesor.items():
+    # 3. Cero topes por profesor y tope máximo diario en sala (regulares + electivos)
+    for prof_id in todos_profes_ids:
+        lista_cargas = cargas_por_profesor[prof_id]
+        lista_el = electivos_por_profesor[prof_id]
         for d in dias:
             for b in bloques:
-                model.Add(sum(x[(c["id"], d, b)] for c in lista_cargas) <= 1)
+                model.Add(
+                    sum(x[(c["id"], d, b)] for c in lista_cargas)
+                    + sum(y[(el["id"], d, b)] for el in lista_el)
+                    <= 1
+                )
             model.Add(
                 sum(x[(c["id"], d, b)] for c in lista_cargas for b in bloques)
+                + sum(y[(el["id"], d, b)] for el in lista_el for b in bloques)
                 <= max_horas_profesor[prof_id]
             )
 
-    # 4. Máximo 2 bloques diarios de la misma asignatura por curso
+    # 4. Máximo 2 bloques diarios de la misma asignatura o del mismo electivo
     for c in cargas:
         cid = c["id"]
         for d in dias:
             model.Add(sum(x[(cid, d, b)] for b in bloques) <= 2)
+    for el in electivos_validos:
+        eid = el["id"]
+        for d in dias:
+            model.Add(sum(y[(eid, d, b)] for b in bloques) <= 2)
 
     objetivo = []
 
@@ -307,7 +437,16 @@ def generar_horario_ortools(
     avisos = []
     if reglas_activas:
         avisos = _aplicar_reglas_personalizadas(
-            model, x, objetivo, cargas, reglas_activas, bloques, cargas_por_profesor
+            model,
+            x,
+            y,
+            objetivo,
+            cargas,
+            electivos_validos,
+            reglas_activas,
+            bloques,
+            cargas_por_profesor,
+            electivos_por_profesor,
         )
 
     # Preferencias flexibles por asignatura (temprano / tarde + qué tan estricta)
@@ -318,25 +457,43 @@ def generar_horario_ortools(
         intensidad = int(c.get("intensidad_franja", 2))
         if franja == "sin_preferencia":
             continue
-
         cid = c["id"]
         bloques_objetivo = bloques_manana if franja == "temprano" else bloques_tarde
         if not bloques_objetivo:
             continue
-
         if intensidad >= 4:
-            # Estricta (obligatoria)
             for d in dias:
                 for b in bloques:
                     if b not in bloques_objetivo:
                         model.Add(x[(cid, d, b)] == 0)
         else:
-            # Preferencia blanda (no estricta) según intensidad elegida
             peso_base = PESOS_INTENSIDAD.get(intensidad, 15)
             peso_final = max(1, int(round(peso_base * factor_prioridad_franja)))
             for d in dias:
                 for b in bloques_objetivo:
                     objetivo.append(peso_final * x[(cid, d, b)])
+
+    # Preferencias flexibles por electivo
+    for el in electivos_validos:
+        franja = el.get("preferencia_franja") or "sin_preferencia"
+        intensidad = int(el.get("intensidad_franja", 2))
+        if franja == "sin_preferencia":
+            continue
+        eid = el["id"]
+        bloques_objetivo = bloques_manana if franja == "temprano" else bloques_tarde
+        if not bloques_objetivo:
+            continue
+        if intensidad >= 4:
+            for d in dias:
+                for b in bloques:
+                    if b not in bloques_objetivo:
+                        model.Add(y[(eid, d, b)] == 0)
+        else:
+            peso_base = PESOS_INTENSIDAD.get(intensidad, 15)
+            peso_final = max(1, int(round(peso_base * factor_prioridad_franja)))
+            for d in dias:
+                for b in bloques_objetivo:
+                    objetivo.append(peso_final * y[(eid, d, b)])
 
     # Preferencia: Bloques dobles consecutivos SIN recreo ni almuerzo entre medio
     if peso_bloque_doble > 0 and pares_sin_pausa:
@@ -352,14 +509,32 @@ def generar_horario_ortools(
                         ).OnlyEnforceIf(par.Not())
                         objetivo.append(peso_bloque_doble * par)
 
+        for el in electivos_validos:
+            if el.get("prefiere_bloque_doble", 1) and int(el["horas_semanales"]) >= 2:
+                eid = el["id"]
+                for d in dias:
+                    for b1, b2 in pares_sin_pausa:
+                        par = model.NewBoolVar(f"par_e{eid}_d{d}_b{b1}_{b2}")
+                        model.AddBoolAnd([y[(eid, d, b1)], y[(eid, d, b2)]]).OnlyEnforceIf(par)
+                        model.AddBoolOr(
+                            [y[(eid, d, b1)].Not(), y[(eid, d, b2)].Not()]
+                        ).OnlyEnforceIf(par.Not())
+                        objetivo.append(peso_bloque_doble * par)
+
     # Preferencia: Compactar horario docente (menos ventanas)
     if peso_compacto_profesor > 0 and len(bloques) >= 2:
-        for prof_id, lista_cargas in cargas_por_profesor.items():
+        for prof_id in todos_profes_ids:
+            lista_cargas = cargas_por_profesor[prof_id]
+            lista_el = electivos_por_profesor[prof_id]
             for d in dias:
                 ocupado = {}
                 for b in bloques:
                     occ = model.NewBoolVar(f"occ_p{prof_id}_d{d}_b{b}")
-                    model.Add(occ == sum(x[(c["id"], d, b)] for c in lista_cargas))
+                    model.Add(
+                        occ
+                        == sum(x[(c["id"], d, b)] for c in lista_cargas)
+                        + sum(y[(el["id"], d, b)] for el in lista_el)
+                    )
                     ocupado[b] = occ
                 for idx in range(len(bloques) - 1):
                     b1, b2 = bloques[idx], bloques[idx + 1]
@@ -385,12 +560,14 @@ def generar_horario_ortools(
             "ok": False,
             "mensaje": (
                 "No se encontró un horario factible con las restricciones actuales. "
-                "Revisa las matrices de bloqueo (cursos o docentes), si alguna prioridad está en modo 'Estricta' o si hay reglas duras en conflicto."
+                "Revisa las matrices de bloqueo (cursos o docentes), la disponibilidad común de los electivos, "
+                "si alguna prioridad está en modo 'Estricta' o si hay reglas duras en conflicto."
             ),
             "duracion": duracion,
         }
 
     horario_resultado = []
+    horario_electivos_resultado = []
     total_con_franja = 0
     cumplidas_franja = 0
 
@@ -418,6 +595,26 @@ def generar_horario_ortools(
                         ):
                             cumplidas_franja += 1
 
+    for el in electivos_validos:
+        eid = el["id"]
+        franja = el.get("preferencia_franja") or "sin_preferencia"
+        for d in dias:
+            for b in bloques:
+                if solver.Value(y[(eid, d, b)]) == 1:
+                    horario_electivos_resultado.append(
+                        {
+                            "electivo_id": eid,
+                            "dia": d,
+                            "bloque": b,
+                        }
+                    )
+                    if franja in ("temprano", "tarde"):
+                        total_con_franja += 1
+                        if (franja == "temprano" and b in bloques_manana) or (
+                            franja == "tarde" and b in bloques_tarde
+                        ):
+                            cumplidas_franja += 1
+
     pct_franja = (
         round(100 * cumplidas_franja / total_con_franja, 1)
         if total_con_franja > 0
@@ -429,9 +626,11 @@ def generar_horario_ortools(
         "estado": "Óptimo" if status == cp_model.OPTIMAL else "Factible",
         "duracion": duracion,
         "horario": horario_resultado,
+        "horario_electivos": horario_electivos_resultado,
         "avisos": avisos,
         "metricas": {
-            "total_bloques": len(horario_resultado),
+            "total_bloques": len(horario_resultado) + len(horario_electivos_resultado),
+            "bloques_electivos": len(horario_electivos_resultado),
             "pct_franja": pct_franja,
             "cumplidas_franja": cumplidas_franja,
             "total_con_franja": total_con_franja,

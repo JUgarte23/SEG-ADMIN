@@ -125,10 +125,13 @@ def _tabla_horario(
 
     row_idx = 1
     for item in info_jornada["jornada"]:
-        hora_txt = f"{item['hora_inicio']} - {item['hora_fin']}"
+        hi = str(item.get("hora_inicio") or "").strip()
+        hf = str(item.get("hora_fin") or "").strip()
+        hora_txt = f"{hi} - {hf}" if (hi and hf) else (hi or hf)
         if item["tipo"] != "clase":
             etq = escape(item["etiqueta"])
-            fila = [Paragraph(f"<b>{etq}</b><br/>{escape(hora_txt)}", styles["hora"])] + [
+            lbl_col0 = f"<b>{etq}</b><br/>{escape(hora_txt)}" if hora_txt else f"<b>{etq}</b>"
+            fila = [Paragraph(lbl_col0, styles["hora"])] + [
                 Paragraph(f"<b>{etq}</b>", styles["pausa"]) for _ in DIAS_SEMANA
             ]
             data.append(fila)
@@ -138,7 +141,8 @@ def _tabla_horario(
             continue
 
         b = item["numero_bloque"]
-        fila = [Paragraph(f"<b>B{b}</b><br/>{escape(hora_txt)}", styles["hora"])]
+        lbl_b = f"<b>Bloque {b}</b><br/>{escape(hora_txt)}" if hora_txt else f"<b>Bloque {b}</b>"
+        fila = [Paragraph(lbl_b, styles["hora"])]
         for d_idx in range(len(DIAS_SEMANA)):
             txt, tipo_c = matriz_celdas.get(d_idx, {}).get(b, ("", "vacio"))
             if tipo_c == "bloqueado":
@@ -373,7 +377,7 @@ def generar_pdf_entregable(
             )
             story.extend(_encabezado_pagina(f"Docente — {p['nombre']}", sub, logo_path, ancho, styles))
 
-            # Resumen de llegada/salida por día
+            # Resumen de llegada/salida por día (en bloques genéricos)
             j_prof = jornadas_profesores.get(pid, {})
             partes_j = []
             for d_idx, d_nom in enumerate(DIAS_SEMANA):
@@ -383,9 +387,9 @@ def generar_pdf_entregable(
                 elif not jd.get("asiste", True):
                     partes_j.append(f"<b>{d_nom[:3]}:</b> No asiste")
                 else:
-                    partes_j.append(
-                        f"<b>{d_nom[:3]}:</b> {escape(jd['hora_llegada'])}-{escape(jd['hora_salida'])}"
-                    )
+                    bl = jd.get("bloque_llegada", 1)
+                    bs = jd.get("bloque_salida", 8)
+                    partes_j.append(f"<b>{d_nom[:3]}:</b> B{bl}-B{bs}")
             story.append(
                 Paragraph(
                     "<b>Jornada de llegada y salida:</b> " + "  |  ".join(partes_j),

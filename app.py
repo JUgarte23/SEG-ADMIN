@@ -45,6 +45,7 @@ from src.database import (
     importar_malla_mineduc_nivel,
     init_db,
     intercambiar_bloques_curso,
+    limpiar_horas_jornada,
     listar_asignaturas,
     listar_carga_academica,
     listar_cursos,
@@ -287,14 +288,17 @@ def render_matriz_disponibilidad(
     habilitados_count = 0
 
     for item in info_jornada["jornada"]:
-        hora_txt = f"{item['hora_inicio']} - {item['hora_fin']}"
+        hi = str(item.get("hora_inicio") or "").strip()
+        hf = str(item.get("hora_fin") or "").strip()
+        hora_txt = f"{hi} - {hf}" if (hi and hf) else (hi or hf)
+        suf_hora = f" ({hora_txt})" if hora_txt else ""
         if item["tipo"] != "clase":
             icono = "☕" if item["tipo"] == "recreo" else "🍽️"
             st.markdown(
                 f"<div style='background:#F4F7FB; border-left:4px solid "
                 f"{SEG_VERDE if item['tipo']=='recreo' else SEG_NARANJO}; "
                 f"padding:3px 10px; border-radius:4px; font-size:0.82rem; color:#4A5B70; margin:3px 0;'>"
-                f"{icono} <strong>{item['etiqueta']}</strong> ({hora_txt})</div>",
+                f"{icono} <strong>{item['etiqueta']}</strong>{suf_hora}</div>",
                 unsafe_allow_html=True,
             )
             continue
@@ -302,7 +306,7 @@ def render_matriz_disponibilidad(
         b = item["numero_bloque"]
         turno_ico = "🌅" if item["es_manana"] else "🌇"
         cols = st.columns([2.2] + [1] * len(DIAS_SEMANA))
-        cols[0].write(f"{turno_ico} **B{b}** ({hora_txt})")
+        cols[0].write(f"{turno_ico} **Bloque {b}**{suf_hora}")
 
         for d_idx in range(len(DIAS_SEMANA)):
             permitido = cols[d_idx + 1].checkbox(
@@ -377,16 +381,20 @@ def construir_grilla_horario(
 
     filas = []
     for item in info_jornada["jornada"]:
-        hora_txt = f"{item['hora_inicio']} - {item['hora_fin']}"
+        hi = str(item.get("hora_inicio") or "").strip()
+        hf = str(item.get("hora_fin") or "").strip()
+        hora_txt = f"{hi} - {hf}" if (hi and hf) else (hi or hf)
         if item["tipo"] == "clase":
             b = item["numero_bloque"]
-            fila = {"Horario": f"B{b} · {hora_txt}"}
+            lbl = f"Bloque {b} · {hora_txt}" if hora_txt else f"Bloque {b}"
+            fila = {"Horario": lbl}
             for dia_nom in DIAS_SEMANA:
                 fila[dia_nom] = matriz[dia_nom][b]
         else:
             icono = "☕" if item["tipo"] == "recreo" else "🍽️"
             etiqueta = f"{icono} {item['etiqueta']}"
-            fila = {"Horario": f"{item['etiqueta']} ({hora_txt})"}
+            lbl = f"{item['etiqueta']} ({hora_txt})" if hora_txt else item["etiqueta"]
+            fila = {"Horario": lbl}
             for dia_nom in DIAS_SEMANA:
                 fila[dia_nom] = etiqueta
         filas.append(fila)
@@ -420,10 +428,13 @@ def construir_grilla_disponibles(
 ) -> pd.DataFrame:
     filas = []
     for item in info_jornada["jornada"]:
-        hora_txt = f"{item['hora_inicio']} - {item['hora_fin']}"
+        hi = str(item.get("hora_inicio") or "").strip()
+        hf = str(item.get("hora_fin") or "").strip()
+        hora_txt = f"{hi} - {hf}" if (hi and hf) else (hi or hf)
         if item["tipo"] == "clase":
             b = item["numero_bloque"]
-            fila = {"Horario": f"B{b} · {hora_txt}"}
+            lbl = f"Bloque {b} · {hora_txt}" if hora_txt else f"Bloque {b}"
+            fila = {"Horario": lbl}
             for d_idx, dia_nom in enumerate(DIAS_SEMANA):
                 profs = matriz_disponibles.get(d_idx, {}).get(b, [])
                 if profs:
@@ -433,7 +444,8 @@ def construir_grilla_disponibles(
         else:
             icono = "☕" if item["tipo"] == "recreo" else "🍽️"
             etiqueta = f"{icono} {item['etiqueta']}"
-            fila = {"Horario": f"{item['etiqueta']} ({hora_txt})"}
+            lbl = f"{item['etiqueta']} ({hora_txt})" if hora_txt else item["etiqueta"]
+            fila = {"Horario": lbl}
             for dia_nom in DIAS_SEMANA:
                 fila[dia_nom] = etiqueta
         filas.append(fila)
@@ -1063,7 +1075,7 @@ with tab_admin:
                 filas_p.append(
                     {
                         "Docente": p["nombre"],
-                        "Especialidades": p["especialidades"],
+                        "Asignaturas que dicta": p["especialidades"],
                         "Contrato (h)": p["horas_contrato"],
                         "Tope sala": p["horas_en_sala"],
                         "Asignadas": asig_h,
@@ -1075,13 +1087,21 @@ with tab_admin:
                 )
             st.dataframe(pd.DataFrame(filas_p), use_container_width=True, hide_index=True)
 
+        nombres_asigs_disp = [a["nombre"] for a in asignaturas]
         col_d_izq, col_d_der = st.columns([1.3, 2.7], gap="large")
 
         with col_d_izq:
             st.markdown("#### Agregar nuevo docente")
             with st.form("form_prof", clear_on_submit=True):
                 nom_p = st.text_input("Nombre completo", placeholder="Ej. Paula Contreras")
-                esp_p = st.text_input("Especialidades (coma)", placeholder="Ej. Matemática, Física")
+                asigs_p_sel = st.multiselect(
+                    "Asignaturas que puede dictar (elige una o varias)",
+                    options=nombres_asigs_disp,
+                )
+                otras_asigs_p = st.text_input(
+                    "Otras asignaturas (opcional, separadas por coma)",
+                    placeholder="Ej. Taller Robótica",
+                )
                 dc1, dc2 = st.columns(2)
                 h_cont = dc1.number_input("Contrato (h)", 1, 44, 44)
                 h_sala = dc2.number_input("Tope sala (bloques)", 1, 44, 30)
@@ -1090,8 +1110,11 @@ with tab_admin:
                 max_h = dc4.number_input("Máx. bloques/día", 1, 10, 6)
                 if st.form_submit_button("➕ Agregar docente", type="primary", use_container_width=True):
                     if nom_p.strip():
+                        extras = [x.strip() for x in otras_asigs_p.split(",") if x.strip()]
+                        todas_esp = list(dict.fromkeys(asigs_p_sel + extras))
+                        esp_final = ", ".join(todas_esp)
                         try:
-                            crear_profesor(nom_p, esp_p, int(h_cont), int(h_sala), int(h_nolec), int(max_h))
+                            crear_profesor(nom_p, esp_final, int(h_cont), int(h_sala), int(h_nolec), int(max_h))
                             st.success(f"Docente {nom_p} agregado.")
                             st.rerun()
                         except Exception as e:
@@ -1099,20 +1122,27 @@ with tab_admin:
 
         with col_d_der:
             if not profesores:
-                st.info("Agrega tu primer docente a la izquierda para gestionar sus horas y matriz de disponibilidad.")
+                st.info("Agrega tu primer docente a la izquierda para gestionar sus asignaturas, jornada y matriz.")
             else:
                 p_map = {p["nombre"]: p for p in profesores}
                 p_sel_nom = st.selectbox(
-                    "Selecciona un docente para editar sus datos y su matriz horaria:",
+                    "Selecciona un docente para editar sus asignaturas, llegada/salida y matriz:",
                     list(p_map.keys()),
                     key="admin_prof_sel",
                 )
                 p_sel = p_map[p_sel_nom]
                 pid = p_sel["id"]
 
-                with st.expander("✏️ Editar contrato, horas en sala y no lectivas", expanded=False):
+                with st.expander("✏️ Editar asignaturas asignadas, contrato, horas en sala y no lectivas", expanded=False):
+                    actuales_lista = [x.strip() for x in p_sel["especialidades"].split(",") if x.strip()]
+                    opciones_edit = list(dict.fromkeys(nombres_asigs_disp + actuales_lista))
                     with st.form(f"form_edit_prof_{pid}"):
-                        e_esp = st.text_input("Especialidades", value=p_sel["especialidades"])
+                        e_asigs_sel = st.multiselect(
+                            "Asignaturas que puede dictar (una o varias)",
+                            options=opciones_edit,
+                            default=actuales_lista,
+                        )
+                        e_otras = st.text_input("Agregar otras (opcional, separadas por coma)", value="")
                         ec1, ec2, ec3, ec4 = st.columns(4)
                         e_cont = ec1.number_input("Contrato (h)", 1, 44, int(p_sel["horas_contrato"]))
                         e_sala = ec2.number_input("Tope sala", 1, 44, int(p_sel["horas_en_sala"]))
@@ -1120,29 +1150,41 @@ with tab_admin:
                         e_maxd = ec4.number_input("Máx/día", 1, 10, int(p_sel["max_horas_dia"]))
                         b_save, b_del = st.columns([2, 1])
                         if b_save.form_submit_button("💾 Guardar cambios", type="primary", use_container_width=True):
-                            actualizar_profesor(pid, e_esp, int(e_cont), int(e_sala), int(e_nolec), int(e_maxd))
+                            extras_e = [x.strip() for x in e_otras.split(",") if x.strip()]
+                            esp_e_final = ", ".join(list(dict.fromkeys(e_asigs_sel + extras_e)))
+                            actualizar_profesor(pid, esp_e_final, int(e_cont), int(e_sala), int(e_nolec), int(e_maxd))
                             st.success("Docente actualizado.")
                             st.rerun()
                         if b_del.form_submit_button("🗑️ Eliminar", use_container_width=True):
                             eliminar_profesor(pid)
                             st.rerun()
 
-                st.markdown(f"### Horario de llegada y salida por día — **{p_sel_nom}**")
+                bloques_disp_p = info_jornada["bloques"] or [1, 2, 3, 4, 5, 6, 7, 8]
+                b_min_p, b_max_p = min(bloques_disp_p), max(bloques_disp_p)
+                opciones_b_str = [f"B{b}" for b in bloques_disp_p]
+
+                st.markdown(f"### Bloque de llegada y salida por día — **{p_sel_nom}**")
                 st.caption(
-                    "Define a qué hora llega y se va cada día. Esta jornada se usa para la guía de **Docentes Disponibles (Reemplazos)** "
-                    "y puedes aplicarla con un clic para bloquear automáticamente los bloques fuera de su horario."
+                    "Define desde qué bloque llega y hasta qué bloque se queda cada día (formato genérico sin horas fijas). "
+                    "Se usa en la guía de **Docentes Disponibles (Reemplazos)** y puedes aplicarlo a su matriz con un clic."
                 )
                 j_actual_p = jornadas_profesores_all.get(pid, {})
                 filas_j_p = []
                 for d_idx, d_nom in enumerate(DIAS_SEMANA):
-                    jd = j_actual_p.get(d_idx, {"asiste": True, "hora_llegada": "08:00", "hora_salida": "15:20"})
+                    jd = j_actual_p.get(d_idx, {"asiste": True, "bloque_llegada": b_min_p, "bloque_salida": b_max_p})
+                    bl_val = int(jd.get("bloque_llegada", b_min_p))
+                    bs_val = int(jd.get("bloque_salida", b_max_p))
+                    if bl_val not in bloques_disp_p:
+                        bl_val = b_min_p
+                    if bs_val not in bloques_disp_p:
+                        bs_val = b_max_p
                     filas_j_p.append(
                         {
                             "dia_idx": d_idx,
                             "Día": d_nom,
                             "Asiste": bool(jd.get("asiste", True)),
-                            "Llegada (HH:MM)": jd.get("hora_llegada", "08:00"),
-                            "Salida (HH:MM)": jd.get("hora_salida", "15:20"),
+                            "Llega (Bloque)": f"B{bl_val}",
+                            "Se va (Bloque)": f"B{bs_val}",
                         }
                     )
                 edited_jp = st.data_editor(
@@ -1155,8 +1197,12 @@ with tab_admin:
                         "dia_idx": None,
                         "Día": st.column_config.TextColumn("Día"),
                         "Asiste": st.column_config.CheckboxColumn("Asiste"),
-                        "Llegada (HH:MM)": st.column_config.TextColumn("Llegada (HH:MM)"),
-                        "Salida (HH:MM)": st.column_config.TextColumn("Salida (HH:MM)"),
+                        "Llega (Bloque)": st.column_config.SelectboxColumn(
+                            "Llega (Bloque)", options=opciones_b_str, required=True
+                        ),
+                        "Se va (Bloque)": st.column_config.SelectboxColumn(
+                            "Se va (Bloque)", options=opciones_b_str, required=True
+                        ),
                     },
                 )
                 jb1, jb2 = st.columns(2)
@@ -1165,16 +1211,16 @@ with tab_admin:
                         {
                             "dia": int(r["dia_idx"]),
                             "asiste": bool(r["Asiste"]),
-                            "hora_llegada": r["Llegada (HH:MM)"],
-                            "hora_salida": r["Salida (HH:MM)"],
+                            "bloque_llegada": int(str(r["Llega (Bloque)"]).replace("B", "")),
+                            "bloque_salida": int(str(r["Se va (Bloque)"]).replace("B", "")),
                         }
                         for _, r in edited_jp.iterrows()
                     ]
                     guardar_jornada_profesor(pid, filas_save)
-                    st.success("Horario de llegada y salida guardado.")
+                    st.success("Jornada de llegada y salida guardada.")
                     st.rerun()
                 if jb2.button(
-                    "⚡ Guardar y bloquear bloques fuera de horario",
+                    "⚡ Guardar y bloquear bloques fuera de jornada",
                     key=f"apl_jp_{pid}",
                     type="primary",
                     use_container_width=True,
@@ -1183,13 +1229,13 @@ with tab_admin:
                         {
                             "dia": int(r["dia_idx"]),
                             "asiste": bool(r["Asiste"]),
-                            "hora_llegada": r["Llegada (HH:MM)"],
-                            "hora_salida": r["Salida (HH:MM)"],
+                            "bloque_llegada": int(str(r["Llega (Bloque)"]).replace("B", "")),
+                            "bloque_salida": int(str(r["Se va (Bloque)"]).replace("B", "")),
                         }
                         for _, r in edited_jp.iterrows()
                     ]
                     n_bloq = aplicar_jornada_a_matriz_profesor(pid, filas_save, info_jornada)
-                    st.success(f"Jornada guardada y matriz actualizada ({n_bloq} bloques bloqueados fuera de horario).")
+                    st.success(f"Jornada guardada y matriz actualizada ({n_bloq} bloques bloqueados fuera de jornada).")
                     st.rerun()
 
                 st.divider()
@@ -1215,7 +1261,8 @@ with tab_admin:
     with sub_jornada:
         st.subheader("Estructura diaria de bloques, recreos y almuerzo")
         st.write(
-            "Define las horas de entrada, bloques de clase, recreos y almuerzo. "
+            "Define los bloques de clase, recreos y almuerzo. Las horas reloj son **opcionales** (si las dejas en blanco, "
+            "la plataforma trabaja en modo genérico solo con nombres de bloques). "
             "Los bloques marcados como **¿Es mañana?** se usan para las prioridades de **Temprano** vs **Tarde**."
         )
         df_jornada = pd.DataFrame(
@@ -1223,8 +1270,8 @@ with tab_admin:
                 {
                     "tipo": it["tipo"],
                     "etiqueta": it["etiqueta"],
-                    "hora_inicio": it["hora_inicio"],
-                    "hora_fin": it["hora_fin"],
+                    "hora_inicio": it["hora_inicio"] or "",
+                    "hora_fin": it["hora_fin"] or "",
                     "es_manana": bool(it["es_manana"]),
                 }
                 for it in info_jornada["jornada"]
@@ -1239,12 +1286,13 @@ with tab_admin:
                     "Tipo", options=["clase", "recreo", "almuerzo"], required=True
                 ),
                 "etiqueta": st.column_config.TextColumn("Etiqueta", required=True),
-                "hora_inicio": st.column_config.TextColumn("Inicio (HH:MM)", required=True),
-                "hora_fin": st.column_config.TextColumn("Fin (HH:MM)", required=True),
+                "hora_inicio": st.column_config.TextColumn("Inicio (opcional)", required=False),
+                "hora_fin": st.column_config.TextColumn("Fin (opcional)", required=False),
                 "es_manana": st.column_config.CheckboxColumn("¿Es mañana?"),
             },
         )
-        if st.button("💾 Guardar estructura de jornada", type="primary"):
+        cj1, cj2 = st.columns([2, 1.5])
+        if cj1.button("💾 Guardar estructura de jornada", type="primary", use_container_width=True):
             items_nuevos = edited_j.dropna(subset=["tipo", "etiqueta"]).to_dict("records")
             if not any(it["tipo"] == "clase" for it in items_nuevos):
                 st.error("Debe haber al menos un bloque de tipo 'clase'.")
@@ -1252,6 +1300,10 @@ with tab_admin:
                 guardar_jornada(items_nuevos)
                 st.success("Jornada actualizada.")
                 st.rerun()
+        if cj2.button("🧹 Borrar todas las horas (modo genérico)", use_container_width=True):
+            limpiar_horas_jornada()
+            st.success("Horas eliminadas. La jornada quedó en modo genérico por bloques.")
+            st.rerun()
 
 # ==============================================================================
 # TAB 2: GENERAR HORARIOS (OR-TOOLS CP-SAT)
@@ -1363,7 +1415,9 @@ with tab_horarios:
                     elif not jd.get("asiste", True):
                         resumen_j.append(f"**{d_nom[:3]}:** No asiste")
                     else:
-                        resumen_j.append(f"**{d_nom[:3]}:** {jd['hora_llegada']}-{jd['hora_salida']}")
+                        bl = jd.get("bloque_llegada", 1)
+                        bs = jd.get("bloque_salida", 8)
+                        resumen_j.append(f"**{d_nom[:3]}:** B{bl}-B{bs}")
                 st.caption("🕒 Jornada de llegada y salida: " + " · ".join(resumen_j))
 
                 bloq_p = {(d, b) for (p_id, d, b) in indisp_all if p_id == pid}

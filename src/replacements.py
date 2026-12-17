@@ -11,7 +11,7 @@ def _profesor_presente_en_bloque(
     jornadas_profesores: Optional[Dict[int, Dict[int, Dict]]],
     bloques_tiempos: Dict[int, Tuple[Optional[int], Optional[int]]],
 ) -> Tuple[bool, str]:
-    """Verifica si el docente está dentro de su horario de llegada/salida ese día y bloque."""
+    """Verifica si el docente está dentro de su bloque de llegada/salida ese día."""
     if not jornadas_profesores or profesor_id not in jornadas_profesores:
         return True, "Jornada completa"
     j_dia = jornadas_profesores[profesor_id].get(dia)
@@ -19,15 +19,14 @@ def _profesor_presente_en_bloque(
         return True, "Jornada completa"
     if not j_dia.get("asiste", True):
         return False, "No asiste"
-    lleg_str = j_dia.get("hora_llegada", "08:00")
-    sal_str = j_dia.get("hora_salida", "15:20")
-    lleg = hhmm_a_minutos(lleg_str)
-    sal = hhmm_a_minutos(sal_str)
-    b_ini, b_fin = bloques_tiempos.get(bloque, (None, None))
-    if b_ini is not None and b_fin is not None and lleg is not None and sal is not None:
-        if b_ini < lleg or b_fin > sal:
-            return False, f"{lleg_str} - {sal_str}"
-    return True, f"{lleg_str} - {sal_str}"
+    b_lleg = j_dia.get("bloque_llegada")
+    b_sal = j_dia.get("bloque_salida")
+    if b_lleg is not None and b_sal is not None:
+        etq = f"B{int(b_lleg)} - B{int(b_sal)}"
+        if bloque < int(b_lleg) or bloque > int(b_sal):
+            return False, etq
+        return True, etq
+    return True, "Jornada completa"
 
 
 def _extraer_tiempos_bloques(info_jornada: Optional[Dict]) -> Dict[int, Tuple[Optional[int], Optional[int]]]:

@@ -23,20 +23,20 @@ FRANJA_LABELS = {
     "tarde": "🌇 Tarde",
 }
 
-# Jornada escolar JEC típica en Chile (8 bloques de 45 min + 2 recreos + almuerzo)
+# Jornada escolar genérica por bloques (sin horas fijas; las horas son opcionales)
 JORNADA_DEFAULT = [
     # (orden, tipo, numero_bloque, etiqueta, hora_inicio, hora_fin, es_manana)
-    (1, "clase", 1, "Bloque 1", "08:00", "08:45", 1),
-    (2, "clase", 2, "Bloque 2", "08:45", "09:30", 1),
-    (3, "recreo", None, "Recreo 1 (20 min)", "09:30", "09:50", 1),
-    (4, "clase", 3, "Bloque 3", "09:50", "10:35", 1),
-    (5, "clase", 4, "Bloque 4", "10:35", "11:20", 1),
-    (6, "recreo", None, "Recreo 2 (15 min)", "11:20", "11:35", 1),
-    (7, "clase", 5, "Bloque 5", "11:35", "12:20", 1),
-    (8, "clase", 6, "Bloque 6", "12:20", "13:05", 1),
-    (9, "almuerzo", None, "Almuerzo (45 min)", "13:05", "13:50", 0),
-    (10, "clase", 7, "Bloque 7", "13:50", "14:35", 0),
-    (11, "clase", 8, "Bloque 8", "14:35", "15:20", 0),
+    (1, "clase", 1, "Bloque 1", "", "", 1),
+    (2, "clase", 2, "Bloque 2", "", "", 1),
+    (3, "recreo", None, "Recreo 1", "", "", 1),
+    (4, "clase", 3, "Bloque 3", "", "", 1),
+    (5, "clase", 4, "Bloque 4", "", "", 1),
+    (6, "recreo", None, "Recreo 2", "", "", 1),
+    (7, "clase", 5, "Bloque 5", "", "", 1),
+    (8, "clase", 6, "Bloque 6", "", "", 1),
+    (9, "almuerzo", None, "Almuerzo", "", "", 0),
+    (10, "clase", 7, "Bloque 7", "", "", 0),
+    (11, "clase", 8, "Bloque 8", "", "", 0),
 ]
 
 
@@ -73,6 +73,12 @@ def _migrar_columnas_faltantes(conn: sqlite3.Connection) -> None:
         conn.execute(
             "ALTER TABLE asignaturas ADD COLUMN intensidad_franja INTEGER NOT NULL DEFAULT 2"
         )
+
+    cols_jp = {r["name"] for r in conn.execute("PRAGMA table_info(jornada_profesor)")}
+    if "bloque_llegada" not in cols_jp:
+        conn.execute("ALTER TABLE jornada_profesor ADD COLUMN bloque_llegada INTEGER NOT NULL DEFAULT 1")
+    if "bloque_salida" not in cols_jp:
+        conn.execute("ALTER TABLE jornada_profesor ADD COLUMN bloque_salida INTEGER NOT NULL DEFAULT 8")
 
 
 def init_db() -> None:
@@ -370,16 +376,17 @@ def cargar_datos_ejemplo() -> None:
                     (curso_ids[c_nom], 4, b),
                 )
 
-        # Ejemplo jornada de llegada/salida por día para cada docente
+        # Ejemplo jornada de llegada/salida por día (en bloques genéricos) para cada docente
         for p_nom, pid in prof_ids.items():
             for d_idx in range(len(DIAS_SEMANA)):
-                salida = "13:05" if (p_nom == "Camila Rojas" and d_idx == 4) else "15:20"
+                b_sal = 6 if (p_nom == "Camila Rojas" and d_idx == 4) else 8
                 conn.execute(
                     """
-                    INSERT INTO jornada_profesor (profesor_id, dia, asiste, hora_llegada, hora_salida)
-                    VALUES (?, ?, 1, '08:00', ?)
+                    INSERT INTO jornada_profesor (
+                        profesor_id, dia, asiste, hora_llegada, hora_salida, bloque_llegada, bloque_salida
+                    ) VALUES (?, ?, 1, '', '', 1, ?)
                     """,
-                    (pid, d_idx, salida),
+                    (pid, d_idx, b_sal),
                 )
 
         # Ejemplo indisponibilidad docente
@@ -511,6 +518,8 @@ def guardar_jornada(items: List[Dict]) -> None:
                 nb = num_bloque
             else:
                 nb = None
+            hi = str(it.get("hora_inicio") or "").strip()
+            hf = str(it.get("hora_fin") or "").strip()
             conn.execute(
                 """
                 INSERT INTO jornada_bloques (orden, tipo, numero_bloque, etiqueta, hora_inicio, hora_fin, es_manana)
@@ -520,12 +529,18 @@ def guardar_jornada(items: List[Dict]) -> None:
                     idx,
                     tipo,
                     nb,
-                    it["etiqueta"].strip(),
-                    it["hora_inicio"].strip(),
-                    it["hora_fin"].strip(),
+                    str(it["etiqueta"]).strip(),
+                    hi,
+                    hf,
                     int(it.get("es_manana", 1)),
                 ),
             )
+
+
+def limpiar_horas_jornada() -> None:
+    """Borra todas las horas reloj de la jornada para dejarla 100% genérica por bloques."""
+    with get_connection() as conn:
+        conn.execute("UPDATE jornada_bloques SET hora_inicio = '', hora_fin = ''")
 
 
 def obtener_info_bloques_clase() -> Dict:
@@ -540,7 +555,9 @@ def obtener_info_bloques_clase() -> Dict:
         if item["tipo"] == "clase" and item["numero_bloque"] is not None:
             b = item["numero_bloque"]
             bloques.append(b)
-            horarios[b] = f"{item['hora_inicio']} - {item['hora_fin']}"
+            hi = str(item.get("hora_inicio") or "").strip()
+            hf = str(item.get("hora_fin") or "").strip()
+            horarios[b] = f"{hi} - {hf}" if (hi and hf) else (hi or hf)
             if item["es_manana"]:
                 bloques_manana.add(b)
             if prev_item is not None and prev_item["tipo"] == "clase":
@@ -788,20 +805,28 @@ def obtener_jornada_profesor(profesor_id: Optional[int] = None) -> Dict[int, Dic
     with get_connection() as conn:
         if profesor_id is not None:
             rows = conn.execute(
-                "SELECT profesor_id, dia, asiste, hora_llegada, hora_salida FROM jornada_profesor WHERE profesor_id = ?",
+                """
+                SELECT profesor_id, dia, asiste, hora_llegada, hora_salida, bloque_llegada, bloque_salida
+                FROM jornada_profesor WHERE profesor_id = ?
+                """,
                 (profesor_id,),
             ).fetchall()
         else:
             rows = conn.execute(
-                "SELECT profesor_id, dia, asiste, hora_llegada, hora_salida FROM jornada_profesor"
+                """
+                SELECT profesor_id, dia, asiste, hora_llegada, hora_salida, bloque_llegada, bloque_salida
+                FROM jornada_profesor
+                """
             ).fetchall()
     resultado: Dict[int, Dict[int, Dict]] = {}
     for r in rows:
         pid = r["profesor_id"]
         resultado.setdefault(pid, {})[r["dia"]] = {
             "asiste": bool(r["asiste"]),
-            "hora_llegada": r["hora_llegada"],
-            "hora_salida": r["hora_salida"],
+            "hora_llegada": r["hora_llegada"] or "",
+            "hora_salida": r["hora_salida"] or "",
+            "bloque_llegada": int(r["bloque_llegada"]) if r["bloque_llegada"] is not None else 1,
+            "bloque_salida": int(r["bloque_salida"]) if r["bloque_salida"] is not None else 8,
         }
     return resultado
 
@@ -811,19 +836,24 @@ def guardar_jornada_profesor(profesor_id: int, filas_dias: List[Dict]) -> None:
         for fila in filas_dias:
             conn.execute(
                 """
-                INSERT INTO jornada_profesor (profesor_id, dia, asiste, hora_llegada, hora_salida)
-                VALUES (?, ?, ?, ?, ?)
+                INSERT INTO jornada_profesor (
+                    profesor_id, dia, asiste, hora_llegada, hora_salida, bloque_llegada, bloque_salida
+                ) VALUES (?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(profesor_id, dia) DO UPDATE SET
                     asiste = excluded.asiste,
                     hora_llegada = excluded.hora_llegada,
-                    hora_salida = excluded.hora_salida
+                    hora_salida = excluded.hora_salida,
+                    bloque_llegada = excluded.bloque_llegada,
+                    bloque_salida = excluded.bloque_salida
                 """,
                 (
                     profesor_id,
                     int(fila["dia"]),
                     int(bool(fila.get("asiste", True))),
-                    str(fila.get("hora_llegada", "08:00")).strip(),
-                    str(fila.get("hora_salida", "15:20")).strip(),
+                    str(fila.get("hora_llegada") or "").strip(),
+                    str(fila.get("hora_salida") or "").strip(),
+                    int(fila.get("bloque_llegada", 1)),
+                    int(fila.get("bloque_salida", 8)),
                 ),
             )
 
@@ -831,16 +861,12 @@ def guardar_jornada_profesor(profesor_id: int, filas_dias: List[Dict]) -> None:
 def aplicar_jornada_a_matriz_profesor(
     profesor_id: int, filas_dias: List[Dict], info_jornada: Dict
 ) -> int:
-    """Guarda llegada/salida y bloquea automáticamente los bloques fuera de esa jornada."""
+    """Guarda llegada/salida por bloque y bloquea automáticamente los bloques fuera de esa jornada."""
     guardar_jornada_profesor(profesor_id, filas_dias)
     mapa_dias = {int(f["dia"]): f for f in filas_dias}
+    bloques = info_jornada.get("bloques", [])
     bloqueados = []
-    for item in info_jornada["jornada"]:
-        if item["tipo"] != "clase" or item["numero_bloque"] is None:
-            continue
-        b = item["numero_bloque"]
-        b_ini = hhmm_a_minutos(item["hora_inicio"])
-        b_fin = hhmm_a_minutos(item["hora_fin"])
+    for b in bloques:
         for d_idx in range(len(DIAS_SEMANA)):
             f = mapa_dias.get(d_idx)
             if not f:
@@ -848,11 +874,10 @@ def aplicar_jornada_a_matriz_profesor(
             if not bool(f.get("asiste", True)):
                 bloqueados.append((d_idx, b))
                 continue
-            lleg = hhmm_a_minutos(f.get("hora_llegada", "08:00"))
-            sal = hhmm_a_minutos(f.get("hora_salida", "15:20"))
-            if b_ini is not None and b_fin is not None and lleg is not None and sal is not None:
-                if b_ini < lleg or b_fin > sal:
-                    bloqueados.append((d_idx, b))
+            b_lleg = int(f.get("bloque_llegada", min(bloques) if bloques else 1))
+            b_sal = int(f.get("bloque_salida", max(bloques) if bloques else 8))
+            if b < b_lleg or b > b_sal:
+                bloqueados.append((d_idx, b))
     guardar_indisponibilidades_profesor(profesor_id, sorted(set(bloqueados)))
     return len(bloqueados)
 
