@@ -133,6 +133,17 @@ def init_db() -> None:
                 FOREIGN KEY (profesor_id) REFERENCES profesores(id) ON DELETE CASCADE
             );
 
+            CREATE TABLE IF NOT EXISTS jornada_profesor (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                profesor_id INTEGER NOT NULL,
+                dia INTEGER NOT NULL,
+                asiste INTEGER NOT NULL DEFAULT 1,
+                hora_llegada TEXT NOT NULL DEFAULT '08:00',
+                hora_salida TEXT NOT NULL DEFAULT '15:20',
+                UNIQUE(profesor_id, dia),
+                FOREIGN KEY (profesor_id) REFERENCES profesores(id) ON DELETE CASCADE
+            );
+
             CREATE TABLE IF NOT EXISTS carga_academica (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 curso_id INTEGER NOT NULL,
@@ -157,6 +168,34 @@ def init_db() -> None:
                 created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
             );
 
+            CREATE TABLE IF NOT EXISTS electivos (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                nombre TEXT NOT NULL UNIQUE,
+                horas_semanales INTEGER NOT NULL,
+                preferencia_franja TEXT NOT NULL DEFAULT 'sin_preferencia',
+                intensidad_franja INTEGER NOT NULL DEFAULT 2,
+                prefiere_bloque_doble INTEGER NOT NULL DEFAULT 1
+            );
+
+            CREATE TABLE IF NOT EXISTS electivo_cursos (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                electivo_id INTEGER NOT NULL,
+                curso_id INTEGER NOT NULL,
+                UNIQUE(electivo_id, curso_id),
+                FOREIGN KEY (electivo_id) REFERENCES electivos(id) ON DELETE CASCADE,
+                FOREIGN KEY (curso_id) REFERENCES cursos(id) ON DELETE CASCADE
+            );
+
+            CREATE TABLE IF NOT EXISTS electivo_docentes (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                electivo_id INTEGER NOT NULL,
+                profesor_id INTEGER NOT NULL,
+                etiqueta_seccion TEXT NOT NULL DEFAULT '',
+                UNIQUE(electivo_id, profesor_id),
+                FOREIGN KEY (electivo_id) REFERENCES electivos(id) ON DELETE CASCADE,
+                FOREIGN KEY (profesor_id) REFERENCES profesores(id) ON DELETE CASCADE
+            );
+
             CREATE TABLE IF NOT EXISTS horarios (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 curso_id INTEGER NOT NULL,
@@ -167,6 +206,14 @@ def init_db() -> None:
                 FOREIGN KEY (curso_id) REFERENCES cursos(id) ON DELETE CASCADE,
                 FOREIGN KEY (asignatura_id) REFERENCES asignaturas(id) ON DELETE CASCADE,
                 FOREIGN KEY (profesor_id) REFERENCES profesores(id) ON DELETE CASCADE
+            );
+
+            CREATE TABLE IF NOT EXISTS horarios_electivos (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                electivo_id INTEGER NOT NULL,
+                dia INTEGER NOT NULL,
+                bloque INTEGER NOT NULL,
+                FOREIGN KEY (electivo_id) REFERENCES electivos(id) ON DELETE CASCADE
             );
 
             CREATE TABLE IF NOT EXISTS reemplazos (
@@ -182,6 +229,21 @@ def init_db() -> None:
                 created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
                 FOREIGN KEY (curso_id) REFERENCES cursos(id) ON DELETE CASCADE,
                 FOREIGN KEY (asignatura_id) REFERENCES asignaturas(id) ON DELETE CASCADE,
+                FOREIGN KEY (profesor_ausente_id) REFERENCES profesores(id) ON DELETE CASCADE,
+                FOREIGN KEY (profesor_reemplazo_id) REFERENCES profesores(id) ON DELETE CASCADE
+            );
+
+            CREATE TABLE IF NOT EXISTS reemplazos_electivos (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                fecha TEXT NOT NULL,
+                dia INTEGER NOT NULL,
+                bloque INTEGER NOT NULL,
+                electivo_id INTEGER NOT NULL,
+                profesor_ausente_id INTEGER NOT NULL,
+                profesor_reemplazo_id INTEGER NOT NULL,
+                motivo TEXT DEFAULT '',
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                FOREIGN KEY (electivo_id) REFERENCES electivos(id) ON DELETE CASCADE,
                 FOREIGN KEY (profesor_ausente_id) REFERENCES profesores(id) ON DELETE CASCADE,
                 FOREIGN KEY (profesor_reemplazo_id) REFERENCES profesores(id) ON DELETE CASCADE
             );
@@ -211,10 +273,16 @@ def limpiar_todo() -> None:
     with get_connection() as conn:
         conn.executescript(
             """
+            DELETE FROM reemplazos_electivos;
             DELETE FROM reemplazos;
+            DELETE FROM horarios_electivos;
             DELETE FROM horarios;
+            DELETE FROM electivo_docentes;
+            DELETE FROM electivo_cursos;
+            DELETE FROM electivos;
             DELETE FROM reglas_personalizadas;
             DELETE FROM carga_academica;
+            DELETE FROM jornada_profesor;
             DELETE FROM indisponibilidad_profesor;
             DELETE FROM bloqueo_curso;
             DELETE FROM profesores;
@@ -302,6 +370,18 @@ def cargar_datos_ejemplo() -> None:
                     (curso_ids[c_nom], 4, b),
                 )
 
+        # Ejemplo jornada de llegada/salida por día para cada docente
+        for p_nom, pid in prof_ids.items():
+            for d_idx in range(len(DIAS_SEMANA)):
+                salida = "13:05" if (p_nom == "Camila Rojas" and d_idx == 4) else "15:20"
+                conn.execute(
+                    """
+                    INSERT INTO jornada_profesor (profesor_id, dia, asiste, hora_llegada, hora_salida)
+                    VALUES (?, ?, 1, '08:00', ?)
+                    """,
+                    (pid, d_idx, salida),
+                )
+
         # Ejemplo indisponibilidad docente
         for b in [7, 8]:
             conn.execute(
@@ -347,8 +427,7 @@ def cargar_datos_ejemplo() -> None:
             ("1° Medio A", "Tecnología", "Diego Morales", 2),
             ("1° Medio A", "Orientación", "Sebastián Díaz", 1),
             ("1° Medio A", "Religión", "Antonia Silva", 2),
-            ("1° Medio A", "Libre Disposición / Talleres", "Cristóbal Vega", 2),
-            # 1° Medio B (38 hrs)
+            # 1° Medio B (36 hrs + 2 hrs de Electivo compartido con 1° Medio A = 38 hrs)
             ("1° Medio B", "Lengua y Literatura", "Francisca Muñoz", 6),
             ("1° Medio B", "Matemática", "Diego Morales", 7),
             ("1° Medio B", "Inglés", "Javiera Herrera", 4),
@@ -361,7 +440,6 @@ def cargar_datos_ejemplo() -> None:
             ("1° Medio B", "Tecnología", "Rodrigo Peña", 2),
             ("1° Medio B", "Orientación", "Francisca Muñoz", 1),
             ("1° Medio B", "Religión", "Antonia Silva", 2),
-            ("1° Medio B", "Libre Disposición / Talleres", "Cristóbal Vega", 2),
         ]
         for c_nom, a_nom, p_nom, horas in cargas:
             conn.execute(
@@ -370,6 +448,29 @@ def cargar_datos_ejemplo() -> None:
                 VALUES (?, ?, ?, ?)
                 """,
                 (curso_ids[c_nom], asig_ids[a_nom], prof_ids[p_nom], horas),
+            )
+
+        # Ejemplo de electivo compartido: mezcla 1° Medio A y 1° Medio B en el mismo bloque con 2 docentes simultáneos
+        cur_el = conn.execute(
+            """
+            INSERT INTO electivos (nombre, horas_semanales, preferencia_franja, intensidad_franja, prefiere_bloque_doble)
+            VALUES (?, ?, ?, ?, ?)
+            """,
+            ("Electivo / Talleres 1° Medio", 2, "tarde", 2, 1),
+        )
+        el_id = cur_el.lastrowid
+        for c_nom in ["1° Medio A", "1° Medio B"]:
+            conn.execute(
+                "INSERT INTO electivo_cursos (electivo_id, curso_id) VALUES (?, ?)",
+                (el_id, curso_ids[c_nom]),
+            )
+        for p_nom, seccion in [
+            ("Cristóbal Vega", "Deportes y Vida Activa"),
+            ("Antonia Silva", "Taller de Artes"),
+        ]:
+            conn.execute(
+                "INSERT INTO electivo_docentes (electivo_id, profesor_id, etiqueta_seccion) VALUES (?, ?, ?)",
+                (el_id, prof_ids[p_nom], seccion),
             )
 
         conn.execute(
@@ -673,6 +774,89 @@ def guardar_indisponibilidades_profesor(profesor_id: int, bloques_bloqueados: Li
             )
 
 
+def hhmm_a_minutos(hhmm: str) -> Optional[int]:
+    try:
+        partes = str(hhmm).strip().split(":")
+        if len(partes) != 2:
+            return None
+        return int(partes[0]) * 60 + int(partes[1])
+    except Exception:
+        return None
+
+
+def obtener_jornada_profesor(profesor_id: Optional[int] = None) -> Dict[int, Dict[int, Dict]]:
+    with get_connection() as conn:
+        if profesor_id is not None:
+            rows = conn.execute(
+                "SELECT profesor_id, dia, asiste, hora_llegada, hora_salida FROM jornada_profesor WHERE profesor_id = ?",
+                (profesor_id,),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                "SELECT profesor_id, dia, asiste, hora_llegada, hora_salida FROM jornada_profesor"
+            ).fetchall()
+    resultado: Dict[int, Dict[int, Dict]] = {}
+    for r in rows:
+        pid = r["profesor_id"]
+        resultado.setdefault(pid, {})[r["dia"]] = {
+            "asiste": bool(r["asiste"]),
+            "hora_llegada": r["hora_llegada"],
+            "hora_salida": r["hora_salida"],
+        }
+    return resultado
+
+
+def guardar_jornada_profesor(profesor_id: int, filas_dias: List[Dict]) -> None:
+    with get_connection() as conn:
+        for fila in filas_dias:
+            conn.execute(
+                """
+                INSERT INTO jornada_profesor (profesor_id, dia, asiste, hora_llegada, hora_salida)
+                VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(profesor_id, dia) DO UPDATE SET
+                    asiste = excluded.asiste,
+                    hora_llegada = excluded.hora_llegada,
+                    hora_salida = excluded.hora_salida
+                """,
+                (
+                    profesor_id,
+                    int(fila["dia"]),
+                    int(bool(fila.get("asiste", True))),
+                    str(fila.get("hora_llegada", "08:00")).strip(),
+                    str(fila.get("hora_salida", "15:20")).strip(),
+                ),
+            )
+
+
+def aplicar_jornada_a_matriz_profesor(
+    profesor_id: int, filas_dias: List[Dict], info_jornada: Dict
+) -> int:
+    """Guarda llegada/salida y bloquea automáticamente los bloques fuera de esa jornada."""
+    guardar_jornada_profesor(profesor_id, filas_dias)
+    mapa_dias = {int(f["dia"]): f for f in filas_dias}
+    bloqueados = []
+    for item in info_jornada["jornada"]:
+        if item["tipo"] != "clase" or item["numero_bloque"] is None:
+            continue
+        b = item["numero_bloque"]
+        b_ini = hhmm_a_minutos(item["hora_inicio"])
+        b_fin = hhmm_a_minutos(item["hora_fin"])
+        for d_idx in range(len(DIAS_SEMANA)):
+            f = mapa_dias.get(d_idx)
+            if not f:
+                continue
+            if not bool(f.get("asiste", True)):
+                bloqueados.append((d_idx, b))
+                continue
+            lleg = hhmm_a_minutos(f.get("hora_llegada", "08:00"))
+            sal = hhmm_a_minutos(f.get("hora_salida", "15:20"))
+            if b_ini is not None and b_fin is not None and lleg is not None and sal is not None:
+                if b_ini < lleg or b_fin > sal:
+                    bloqueados.append((d_idx, b))
+    guardar_indisponibilidades_profesor(profesor_id, sorted(set(bloqueados)))
+    return len(bloqueados)
+
+
 # --- Carga académica por curso ---
 
 def listar_carga_academica(curso_id: Optional[int] = None) -> List[Dict]:
@@ -782,11 +966,145 @@ def eliminar_regla(regla_id: int) -> None:
         conn.execute("DELETE FROM reglas_personalizadas WHERE id = ?", (regla_id,))
 
 
+# --- Electivos / Bloques compartidos (cursos mezclados + múltiples docentes) ---
+
+def listar_electivos() -> List[Dict]:
+    with get_connection() as conn:
+        electivos = [dict(r) for r in conn.execute("SELECT * FROM electivos ORDER BY nombre")]
+        for el in electivos:
+            eid = el["id"]
+            el["cursos"] = [
+                dict(r)
+                for r in conn.execute(
+                    """
+                    SELECT ec.curso_id, c.nombre AS curso_nombre
+                    FROM electivo_cursos ec
+                    JOIN cursos c ON c.id = ec.curso_id
+                    WHERE ec.electivo_id = ?
+                    ORDER BY c.nombre
+                    """,
+                    (eid,),
+                )
+            ]
+            el["docentes"] = [
+                dict(r)
+                for r in conn.execute(
+                    """
+                    SELECT
+                        ed.profesor_id,
+                        p.nombre AS profesor_nombre,
+                        ed.etiqueta_seccion,
+                        p.horas_en_sala,
+                        p.horas_no_lectivas,
+                        p.max_horas_dia
+                    FROM electivo_docentes ed
+                    JOIN profesores p ON p.id = ed.profesor_id
+                    WHERE ed.electivo_id = ?
+                    ORDER BY p.nombre
+                    """,
+                    (eid,),
+                )
+            ]
+            el["curso_ids"] = [c["curso_id"] for c in el["cursos"]]
+            el["profesor_ids"] = [d["profesor_id"] for d in el["docentes"]]
+        return electivos
+
+
+def crear_electivo(
+    nombre: str,
+    horas_semanales: int,
+    curso_ids: List[int],
+    docentes_con_seccion: List[Tuple[int, str]],
+    preferencia_franja: str = "sin_preferencia",
+    intensidad_franja: int = 2,
+    prefiere_bloque_doble: bool = True,
+) -> int:
+    with get_connection() as conn:
+        cur = conn.execute(
+            """
+            INSERT INTO electivos (
+                nombre, horas_semanales, preferencia_franja, intensidad_franja, prefiere_bloque_doble
+            ) VALUES (?, ?, ?, ?, ?)
+            """,
+            (
+                nombre.strip(),
+                int(horas_semanales),
+                preferencia_franja,
+                int(intensidad_franja),
+                int(prefiere_bloque_doble),
+            ),
+        )
+        eid = cur.lastrowid
+        for cid in curso_ids:
+            conn.execute(
+                "INSERT OR IGNORE INTO electivo_cursos (electivo_id, curso_id) VALUES (?, ?)",
+                (eid, int(cid)),
+            )
+        for pid, seccion in docentes_con_seccion:
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO electivo_docentes (electivo_id, profesor_id, etiqueta_seccion)
+                VALUES (?, ?, ?)
+                """,
+                (eid, int(pid), (seccion or "").strip()),
+            )
+        return eid
+
+
+def actualizar_electivo(
+    electivo_id: int,
+    nombre: str,
+    horas_semanales: int,
+    curso_ids: List[int],
+    docentes_con_seccion: List[Tuple[int, str]],
+    preferencia_franja: str,
+    intensidad_franja: int,
+    prefiere_bloque_doble: bool,
+) -> None:
+    with get_connection() as conn:
+        conn.execute(
+            """
+            UPDATE electivos
+            SET nombre = ?, horas_semanales = ?, preferencia_franja = ?, intensidad_franja = ?, prefiere_bloque_doble = ?
+            WHERE id = ?
+            """,
+            (
+                nombre.strip(),
+                int(horas_semanales),
+                preferencia_franja,
+                int(intensidad_franja),
+                int(prefiere_bloque_doble),
+                electivo_id,
+            ),
+        )
+        conn.execute("DELETE FROM electivo_cursos WHERE electivo_id = ?", (electivo_id,))
+        for cid in curso_ids:
+            conn.execute(
+                "INSERT OR IGNORE INTO electivo_cursos (electivo_id, curso_id) VALUES (?, ?)",
+                (electivo_id, int(cid)),
+            )
+        conn.execute("DELETE FROM electivo_docentes WHERE electivo_id = ?", (electivo_id,))
+        for pid, seccion in docentes_con_seccion:
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO electivo_docentes (electivo_id, profesor_id, etiqueta_seccion)
+                VALUES (?, ?, ?)
+                """,
+                (electivo_id, int(pid), (seccion or "").strip()),
+            )
+
+
+def eliminar_electivo(electivo_id: int) -> None:
+    with get_connection() as conn:
+        conn.execute("DELETE FROM electivos WHERE id = ?", (electivo_id,))
+
+
 # --- Horarios y Reemplazos ---
 
-def guardar_horario(entradas: List[Dict]) -> None:
+def guardar_horario(entradas: List[Dict], entradas_electivos: Optional[List[Dict]] = None) -> None:
     with get_connection() as conn:
         conn.execute("DELETE FROM horarios")
+        conn.execute("DELETE FROM horarios_electivos")
         for e in entradas:
             conn.execute(
                 """
@@ -794,6 +1112,14 @@ def guardar_horario(entradas: List[Dict]) -> None:
                 VALUES (?, ?, ?, ?, ?)
                 """,
                 (e["curso_id"], e["asignatura_id"], e["profesor_id"], e["dia"], e["bloque"]),
+            )
+        for ee in (entradas_electivos or []):
+            conn.execute(
+                """
+                INSERT INTO horarios_electivos (electivo_id, dia, bloque)
+                VALUES (?, ?, ?)
+                """,
+                (ee["electivo_id"], ee["dia"], ee["bloque"]),
             )
 
 
@@ -820,6 +1146,104 @@ def obtener_horario() -> List[Dict]:
             """
         ).fetchall()
         return [dict(r) for r in rows]
+
+
+def actualizar_celda_horario(
+    curso_id: int,
+    dia: int,
+    bloque: int,
+    asignatura_id: Optional[int],
+    profesor_id: Optional[int],
+) -> None:
+    """Edita manualmente una celda (curso, día, bloque) del horario regular. Si asignatura_id es None, la vacía."""
+    with get_connection() as conn:
+        conn.execute(
+            "DELETE FROM horarios WHERE curso_id = ? AND dia = ? AND bloque = ?",
+            (curso_id, dia, bloque),
+        )
+        if asignatura_id is not None and profesor_id is not None:
+            conn.execute(
+                """
+                INSERT INTO horarios (curso_id, asignatura_id, profesor_id, dia, bloque)
+                VALUES (?, ?, ?, ?, ?)
+                """,
+                (curso_id, asignatura_id, profesor_id, dia, bloque),
+            )
+
+
+def intercambiar_bloques_curso(
+    curso_id: int, dia1: int, bloque1: int, dia2: int, bloque2: int
+) -> None:
+    """Intercambia el contenido regular de dos bloques dentro de un mismo curso."""
+    with get_connection() as conn:
+        r1 = conn.execute(
+            "SELECT asignatura_id, profesor_id FROM horarios WHERE curso_id = ? AND dia = ? AND bloque = ?",
+            (curso_id, dia1, bloque1),
+        ).fetchone()
+        r2 = conn.execute(
+            "SELECT asignatura_id, profesor_id FROM horarios WHERE curso_id = ? AND dia = ? AND bloque = ?",
+            (curso_id, dia2, bloque2),
+        ).fetchone()
+        conn.execute(
+            "DELETE FROM horarios WHERE curso_id = ? AND ((dia = ? AND bloque = ?) OR (dia = ? AND bloque = ?))",
+            (curso_id, dia1, bloque1, dia2, bloque2),
+        )
+        if r1 is not None:
+            conn.execute(
+                "INSERT INTO horarios (curso_id, asignatura_id, profesor_id, dia, bloque) VALUES (?, ?, ?, ?, ?)",
+                (curso_id, r1["asignatura_id"], r1["profesor_id"], dia2, bloque2),
+            )
+        if r2 is not None:
+            conn.execute(
+                "INSERT INTO horarios (curso_id, asignatura_id, profesor_id, dia, bloque) VALUES (?, ?, ?, ?, ?)",
+                (curso_id, r2["asignatura_id"], r2["profesor_id"], dia1, bloque1),
+            )
+
+
+def mover_bloque_electivo(
+    electivo_id: int, dia_origen: int, bloque_origen: int, dia_destino: int, bloque_destino: int
+) -> None:
+    """Mueve un bloque de electivo compartido de (dia_origen, bloque_origen) a (dia_destino, bloque_destino)."""
+    with get_connection() as conn:
+        conn.execute(
+            """
+            UPDATE horarios_electivos
+            SET dia = ?, bloque = ?
+            WHERE electivo_id = ? AND dia = ? AND bloque = ?
+            """,
+            (dia_destino, bloque_destino, electivo_id, dia_origen, bloque_origen),
+        )
+
+
+def obtener_horario_electivos() -> List[Dict]:
+    electivos_map = {el["id"]: el for el in listar_electivos()}
+    with get_connection() as conn:
+        rows = conn.execute(
+            """
+            SELECT id, electivo_id, dia, bloque
+            FROM horarios_electivos
+            ORDER BY dia, bloque, electivo_id
+            """
+        ).fetchall()
+    resultado = []
+    for r in rows:
+        el = electivos_map.get(r["electivo_id"])
+        if not el:
+            continue
+        resultado.append(
+            {
+                "id": r["id"],
+                "electivo_id": r["electivo_id"],
+                "electivo_nombre": el["nombre"],
+                "dia": r["dia"],
+                "bloque": r["bloque"],
+                "cursos": el["cursos"],
+                "docentes": el["docentes"],
+                "curso_ids": el["curso_ids"],
+                "profesor_ids": el["profesor_ids"],
+            }
+        )
+    return resultado
 
 
 def registrar_reemplazo(
@@ -853,27 +1277,82 @@ def registrar_reemplazo(
         )
 
 
+def registrar_reemplazo_electivo(
+    fecha: str,
+    dia: int,
+    bloque: int,
+    electivo_id: int,
+    profesor_ausente_id: int,
+    profesor_reemplazo_id: int,
+    motivo: str = "",
+) -> None:
+    with get_connection() as conn:
+        conn.execute(
+            """
+            INSERT INTO reemplazos_electivos (
+                fecha, dia, bloque, electivo_id,
+                profesor_ausente_id, profesor_reemplazo_id, motivo
+            ) VALUES (?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                fecha,
+                dia,
+                bloque,
+                electivo_id,
+                profesor_ausente_id,
+                profesor_reemplazo_id,
+                motivo.strip(),
+            ),
+        )
+
+
 def listar_reemplazos() -> List[Dict]:
     with get_connection() as conn:
-        rows = conn.execute(
-            """
-            SELECT
-                r.id,
-                r.fecha,
-                r.dia,
-                r.bloque,
-                c.nombre AS curso_nombre,
-                a.nombre AS asignatura_nombre,
-                pa.nombre AS profesor_ausente,
-                pr.nombre AS profesor_reemplazo,
-                r.motivo,
-                r.created_at
-            FROM reemplazos r
-            JOIN cursos c ON c.id = r.curso_id
-            JOIN asignaturas a ON a.id = r.asignatura_id
-            JOIN profesores pa ON pa.id = r.profesor_ausente_id
-            JOIN profesores pr ON pr.id = r.profesor_reemplazo_id
-            ORDER BY r.created_at DESC
-            """
-        ).fetchall()
-        return [dict(r) for r in rows]
+        regulares = [
+            dict(r)
+            for r in conn.execute(
+                """
+                SELECT
+                    r.id,
+                    r.fecha,
+                    r.dia,
+                    r.bloque,
+                    c.nombre AS curso_nombre,
+                    a.nombre AS asignatura_nombre,
+                    pa.nombre AS profesor_ausente,
+                    pr.nombre AS profesor_reemplazo,
+                    r.motivo,
+                    r.created_at
+                FROM reemplazos r
+                JOIN cursos c ON c.id = r.curso_id
+                JOIN asignaturas a ON a.id = r.asignatura_id
+                JOIN profesores pa ON pa.id = r.profesor_ausente_id
+                JOIN profesores pr ON pr.id = r.profesor_reemplazo_id
+                """
+            ).fetchall()
+        ]
+        electivos_rep = [
+            dict(r)
+            for r in conn.execute(
+                """
+                SELECT
+                    re.id,
+                    re.fecha,
+                    re.dia,
+                    re.bloque,
+                    'Electivo compartido' AS curso_nombre,
+                    e.nombre AS asignatura_nombre,
+                    pa.nombre AS profesor_ausente,
+                    pr.nombre AS profesor_reemplazo,
+                    re.motivo,
+                    re.created_at
+                FROM reemplazos_electivos re
+                JOIN electivos e ON e.id = re.electivo_id
+                JOIN profesores pa ON pa.id = re.profesor_ausente_id
+                JOIN profesores pr ON pr.id = re.profesor_reemplazo_id
+                """
+            ).fetchall()
+        ]
+        todos = regulares + electivos_rep
+        todos.sort(key=lambda x: x["created_at"] or "", reverse=True)
+        return todos
