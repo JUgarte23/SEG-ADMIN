@@ -67,6 +67,11 @@ from src.database import (
     registrar_reemplazo_electivo,
     toggle_regla,
 )
+from src.excel_importer import (
+    analizar_excel_carga,
+    importar_analisis_a_db,
+    listar_hojas_excel,
+)
 from src.mineduc import MALLAS_MINEDUC, obtener_niveles_mineduc
 from src.pdf_export import generar_pdf_entregable
 from src.replacements import (
@@ -723,8 +728,9 @@ tab_admin, tab_generar, tab_horarios, tab_reemplazos, tab_reglas_ia = st.tabs(
 # TAB 1: CONFIGURACIÓN BASE (PASO A PASO: DOCENTES · ASIGNATURAS · CURSOS · ELECTIVOS · JORNADA)
 # ==============================================================================
 with tab_admin:
-    sub_docentes, sub_asig, sub_cursos, sub_electivos, sub_jornada = st.tabs(
+    sub_importar, sub_docentes, sub_asig, sub_cursos, sub_electivos, sub_jornada = st.tabs(
         [
+            "📥 0) Importar desde Excel",
             "👩‍🏫 1) Docentes (Llegada/Salida y Matriz)",
             "📚 2) Asignaturas y Prioridades",
             "🎓 3) Cursos (Matriz y Carga Docente)",
@@ -732,6 +738,146 @@ with tab_admin:
             "⏰ 5) Jornada y Recreos",
         ]
     )
+
+    # --------------------------------------------------------------------------
+    # 0. IMPORTADOR DE EXCEL DE CARGA HORARIA (FÓRMULAS EN W + COLORES + JEFATURA + ELECTIVOS)
+    # --------------------------------------------------------------------------
+    with sub_importar:
+        st.subheader("Importar base desde Excel de Carga Horaria (.xlsx)")
+        st.write(
+            "Sube la planilla del colegio (formato **Asignaturas en col. A**, **Cursos en cols. B–S**, "
+            "**Docentes en col. V** y **fórmulas de horas lectivas en col. W**). "
+            "SEG-Admin lee las fórmulas de la columna W, usa los colores de celda y la hoja **JEFATURA** como respaldo, "
+            "y deduce automáticamente las asignaturas y los **cursos semi-asignados** de cada docente."
+        )
+
+        archivo_xlsx = st.file_uploader(
+            "Selecciona tu archivo Excel (.xlsx)",
+            type=["xlsx"],
+            key="uploader_carga_excel",
+        )
+
+        if archivo_xlsx is not None:
+            file_bytes = archivo_xlsx.getvalue()
+            try:
+                hojas_disponibles, idx_sugerido = listar_hojas_excel(file_bytes)
+                ci1, ci2, ci3 = st.columns([1.4, 1.8, 1.8])
+                hoja_sel = ci1.selectbox(
+                    "Hoja principal de carga:",
+                    options=hojas_disponibles,
+                    index=idx_sugerido,
+                    key="imp_hoja_sel",
+                )
+                usar_jef = ci2.checkbox(
+                    "Usar hoja JEFATURA (Orientación, Consejo y Parvulario)",
+                    value=True,
+                    key="imp_usar_jef",
+                )
+                sep_el = ci3.checkbox(
+                    "Separar electivos e importar hoja ELECTIVOS",
+                    value=True,
+                    key="imp_sep_el",
+                )
+
+                analisis = analizar_excel_carga(
+                    file_bytes=file_bytes,
+                    sheet_name=hoja_sel,
+                    usar_jefatura_hoja=usar_jef,
+                    separar_electivos=sep_el,
+                )
+
+                m1, m2, m3, m4, m5 = st.columns(5)
+                m1.metric("Cursos", len(analisis["cursos"]))
+                m2.metric("Asignaturas", len(analisis["asignaturas"]))
+                m3.metric("Docentes", len(analisis["profesores"]))
+                m4.metric("Cargas Profe→Curso", len(analisis["cargas"]))
+                m5.metric("Electivos compartidos", len(analisis["electivos"]))
+
+                if analisis["sin_asignar"]:
+                    st.warning(
+                        f"⚠️ Hay **{len(analisis['sin_asignar'])}** celda(s) con horas que no tenían fórmula, color único ni jefatura asociada. "
+                        "Puedes revisarlas en la pestaña **Avisos** y asignarlas luego en **3) Cursos**."
+                    )
+                if analisis["conflictos_formula"]:
+                    st.info(
+                        f"ℹ️ Se detectaron **{len(analisis['conflictos_formula'])}** detalle(s) resueltos automáticamente (ej. celdas repetidas en dos fórmulas desempatadas por color)."
+                    )
+
+                pv_prof, pv_cargas, pv_el, pv_av = st.tabs(
+                    [
+                        f"👩‍🏫 Docentes ({len(analisis['profesores'])})",
+                        f"📋 Cargas ({len(analisis['cargas'])})",
+                        f"🔀 Electivos ({len(analisis['electivos'])})",
+                        f"⚠️ Avisos ({len(analisis['sin_asignar']) + len(analisis['conflictos_formula'])})",
+                    ]
+                )
+                with pv_prof:
+                    df_pv_p = pd.DataFrame(
+                        [
+                            {
+                                "Docente": p["nombre"],
+                                "Asignaturas detectadas": p["especialidades"],
+                                "Cursos semi-asignados": ", ".join(p["cursos_asignados"]) or "Todos",
+                                "Contrato (h)": p["horas_contrato"],
+                                "Lectivas (sala)": p["horas_en_sala"],
+                                "No lectivas": p["horas_no_lectivas"],
+                            }
+                            for p in analisis["profesores"]
+                        ]
+                    )
+                    st.dataframe(df_pv_p, use_container_width=True, hide_index=True)
+                with pv_cargas:
+                    if analisis["cargas"]:
+                        st.dataframe(pd.DataFrame(analisis["cargas"]), use_container_width=True, hide_index=True)
+                    else:
+                        st.info("No se detectaron cargas regulares en esta hoja.")
+                with pv_el:
+                    if analisis["electivos"]:
+                        df_pv_e = pd.DataFrame(
+                            [
+                                {
+                                    "Electivo": e["nombre"],
+                                    "Horas/sem": e["horas_semanales"],
+                                    "Cursos mezclados": ", ".join(e["cursos"]),
+                                    "Docentes y secciones": " · ".join(f"{d[0]} ({d[1]})" for d in e["docentes"]),
+                                }
+                                for e in analisis["electivos"]
+                            ]
+                        )
+                        st.dataframe(df_pv_e, use_container_width=True, hide_index=True)
+                    else:
+                        st.info("No se separaron electivos compartidos (o no existe hoja ELECTIVOS).")
+                with pv_av:
+                    if analisis["sin_asignar"]:
+                        st.markdown("##### Celdas con horas sin docente detectado")
+                        st.dataframe(pd.DataFrame(analisis["sin_asignar"]), use_container_width=True, hide_index=True)
+                    if analisis["conflictos_formula"]:
+                        st.markdown("##### Conflictos o notas de importación")
+                        for cf in analisis["conflictos_formula"]:
+                            st.caption(f"• {cf}")
+                    if not analisis["sin_asignar"] and not analisis["conflictos_formula"]:
+                        st.success("Sin advertencias: todas las celdas se asignaron limpiamente.")
+
+                st.divider()
+                imp_c1, imp_c2 = st.columns([2, 1.6])
+                modo_imp = imp_c1.radio(
+                    "¿Cómo deseas importar?",
+                    options=["Reemplazar base actual (recomendado)", "Combinar con los datos existentes"],
+                    horizontal=True,
+                    key="imp_modo_radio",
+                )
+                if imp_c2.button("📥 Confirmar e importar a SEG-Admin", type="primary", use_container_width=True):
+                    res_imp = importar_analisis_a_db(
+                        analisis,
+                        reemplazar_todo=(modo_imp == "Reemplazar base actual (recomendado)"),
+                    )
+                    st.success(
+                        f"¡Base importada! {res_imp['cursos']} cursos, {res_imp['asignaturas']} asignaturas, "
+                        f"{res_imp['profesores']} docentes, {res_imp['cargas']} cargas y {res_imp['electivos']} electivos."
+                    )
+                    st.rerun()
+            except Exception as e:
+                st.error(f"No se pudo analizar el Excel: {e}")
 
     # --------------------------------------------------------------------------
     # 1A. CURSOS: crear curso, matriz de bloques permitidos/bloqueados, y horas por asignatura
