@@ -6,10 +6,18 @@ from ortools.sat.python import cp_model
 
 from src.database import DIAS_SEMANA
 
+# Pesos blandos según nivel de intensidad (1=Suave, 2=Media, 3=Alta; 4=Estricta es restricción dura)
+PESOS_INTENSIDAD = {
+    1: 5,
+    2: 15,
+    3: 35,
+}
+
 
 def validar_factibilidad_previa(
     cargas: List[Dict],
     indisponibilidades: Set[Tuple[int, int, int]],
+    bloqueos_curso: Set[Tuple[int, int, int]],
     bloques: List[int],
 ) -> List[str]:
     """Detecta problemas obvios antes de correr el solver para dar mensajes claros."""
@@ -33,9 +41,11 @@ def validar_factibilidad_previa(
         nombre_profe[c["profesor_id"]] = c["profesor_nombre"]
 
     for cid, h in horas_por_curso.items():
-        if h > total_bloques_semana:
+        bloq_c = sum(1 for (c_id, _, b) in bloqueos_curso if c_id == cid and b in bloques_set)
+        disp_c = total_bloques_semana - bloq_c
+        if h > disp_c:
             errores.append(
-                f"El curso {nombre_curso[cid]} tiene {h} horas asignadas, pero la jornada solo tiene {total_bloques_semana} bloques semanales."
+                f"El curso {nombre_curso[cid]} tiene {h} horas asignadas, pero solo tiene {disp_c} bloques habilitados en su matriz semanal."
             )
 
     for pid, h in horas_por_profe.items():
@@ -49,7 +59,7 @@ def validar_factibilidad_previa(
         disponibles = total_bloques_semana - bloqueados
         if h > disponibles:
             errores.append(
-                f"{nombre_profe[pid]} tiene {h} horas asignadas, pero solo {disponibles} bloques disponibles."
+                f"{nombre_profe[pid]} tiene {h} horas asignadas, pero solo {disponibles} bloques habilitados en su matriz docente."
             )
         capacidad_max_diaria = max_dia_profe[pid] * len(DIAS_SEMANA)
         if h > capacidad_max_diaria:
@@ -69,11 +79,9 @@ def _aplicar_reglas_personalizadas(
     bloques: List[int],
     cargas_por_profesor: Dict[int, List[Dict]],
 ) -> List[str]:
-    """Traduce cada regla estructurada (generada por IA o manual) a restricciones OR-Tools CP-SAT."""
     avisos = []
     dias_todos = list(range(len(DIAS_SEMANA)))
     bloques_set = set(bloques)
-
     prof_nombre_a_id = {c["profesor_nombre"].lower(): c["profesor_id"] for c in cargas}
 
     for r in reglas:
@@ -214,8 +222,9 @@ def generar_horario_ortools(
     cargas: List[Dict],
     indisponibilidades: List[Tuple[int, int, int]],
     info_jornada: Dict,
+    bloqueos_curso: Optional[List[Tuple[int, int, int]]] = None,
     reglas_activas: Optional[List[Dict]] = None,
-    peso_manana: int = 10,
+    factor_prioridad_franja: float = 1.0,
     peso_bloque_doble: int = 6,
     peso_compacto_profesor: int = 3,
     tiempo_limite_seg: int = 15,
@@ -225,30 +234,34 @@ def generar_horario_ortools(
 
     bloques = info_jornada["bloques"]
     bloques_manana = info_jornada["bloques_manana"]
+    bloques_tarde = {b for b in bloques if b not in bloques_manana}
     pares_sin_pausa = info_jornada["pares_consecutivos_sin_pausa"]
 
     if not bloques:
         return {"ok": False, "mensaje": "La jornada no tiene bloques de clase configurados."}
 
     indisp_set = set(indisponibilidades)
-    errores_previos = validar_factibilidad_previa(cargas, indisp_set, bloques)
+    bloq_curso_set = set(bloqueos_curso or [])
+
+    errores_previos = validar_factibilidad_previa(cargas, indisp_set, bloq_curso_set, bloques)
     if errores_previos:
         return {"ok": False, "mensaje": "\n".join(errores_previos)}
 
     inicio = time.time()
     model = cp_model.CpModel()
-
     dias = range(len(DIAS_SEMANA))
 
     x = {}
     for c in cargas:
         cid = c["id"]
         pid = c["profesor_id"]
+        curso_id = c["curso_id"]
         for d in dias:
             for b in bloques:
                 var = model.NewBoolVar(f"x_c{cid}_d{d}_b{b}")
                 x[(cid, d, b)] = var
-                if (pid, d, b) in indisp_set:
+                # Bloqueos de matriz docente o matriz de curso
+                if (pid, d, b) in indisp_set or (curso_id, d, b) in bloq_curso_set:
                     model.Add(var == 0)
 
     # 1. Cumplir exactamente las horas semanales de cada carga
@@ -290,24 +303,42 @@ def generar_horario_ortools(
 
     objetivo = []
 
-    # Reglas personalizadas (traducidas por IA o manuales)
+    # Reglas personalizadas (IA o manuales)
     avisos = []
     if reglas_activas:
         avisos = _aplicar_reglas_personalizadas(
             model, x, objetivo, cargas, reglas_activas, bloques, cargas_por_profesor
         )
 
-    # Preferencia 1: Prioridad mañana (respetando bloques marcados como mañana en la jornada)
-    if peso_manana > 0:
-        for c in cargas:
-            if c["prioridad_manana"]:
-                cid = c["id"]
-                for d in dias:
-                    for b in bloques:
-                        if b in bloques_manana:
-                            objetivo.append(peso_manana * x[(cid, d, b)])
+    # Preferencias flexibles por asignatura (temprano / tarde + qué tan estricta)
+    for c in cargas:
+        franja = c.get("preferencia_franja") or (
+            "temprano" if c.get("prioridad_manana") else "sin_preferencia"
+        )
+        intensidad = int(c.get("intensidad_franja", 2))
+        if franja == "sin_preferencia":
+            continue
 
-    # Preferencia 2: Bloques dobles consecutivos SIN recreo ni almuerzo entre medio
+        cid = c["id"]
+        bloques_objetivo = bloques_manana if franja == "temprano" else bloques_tarde
+        if not bloques_objetivo:
+            continue
+
+        if intensidad >= 4:
+            # Estricta (obligatoria)
+            for d in dias:
+                for b in bloques:
+                    if b not in bloques_objetivo:
+                        model.Add(x[(cid, d, b)] == 0)
+        else:
+            # Preferencia blanda (no estricta) según intensidad elegida
+            peso_base = PESOS_INTENSIDAD.get(intensidad, 15)
+            peso_final = max(1, int(round(peso_base * factor_prioridad_franja)))
+            for d in dias:
+                for b in bloques_objetivo:
+                    objetivo.append(peso_final * x[(cid, d, b)])
+
+    # Preferencia: Bloques dobles consecutivos SIN recreo ni almuerzo entre medio
     if peso_bloque_doble > 0 and pares_sin_pausa:
         for c in cargas:
             if c["prefiere_bloque_doble"] and c["horas_semanales"] >= 2:
@@ -321,7 +352,7 @@ def generar_horario_ortools(
                         ).OnlyEnforceIf(par.Not())
                         objetivo.append(peso_bloque_doble * par)
 
-    # Preferencia 3: Compactar horario docente (menos ventanas)
+    # Preferencia: Compactar horario docente (menos ventanas)
     if peso_compacto_profesor > 0 and len(bloques) >= 2:
         for prof_id, lista_cargas in cargas_por_profesor.items():
             for d in dias:
@@ -354,17 +385,20 @@ def generar_horario_ortools(
             "ok": False,
             "mensaje": (
                 "No se encontró un horario factible con las restricciones actuales. "
-                "Revisa si alguna regla dura personalizada entra en conflicto o si un profesor tiene demasiados bloques bloqueados."
+                "Revisa las matrices de bloqueo (cursos o docentes), si alguna prioridad está en modo 'Estricta' o si hay reglas duras en conflicto."
             ),
             "duracion": duracion,
         }
 
     horario_resultado = []
-    total_prio_manana = 0
-    cumplidas_manana = 0
+    total_con_franja = 0
+    cumplidas_franja = 0
 
     for c in cargas:
         cid = c["id"]
+        franja = c.get("preferencia_franja") or (
+            "temprano" if c.get("prioridad_manana") else "sin_preferencia"
+        )
         for d in dias:
             for b in bloques:
                 if solver.Value(x[(cid, d, b)]) == 1:
@@ -377,14 +411,16 @@ def generar_horario_ortools(
                             "bloque": b,
                         }
                     )
-                    if c["prioridad_manana"]:
-                        total_prio_manana += 1
-                        if b in bloques_manana:
-                            cumplidas_manana += 1
+                    if franja in ("temprano", "tarde"):
+                        total_con_franja += 1
+                        if (franja == "temprano" and b in bloques_manana) or (
+                            franja == "tarde" and b in bloques_tarde
+                        ):
+                            cumplidas_franja += 1
 
-    pct_manana = (
-        round(100 * cumplidas_manana / total_prio_manana, 1)
-        if total_prio_manana > 0
+    pct_franja = (
+        round(100 * cumplidas_franja / total_con_franja, 1)
+        if total_con_franja > 0
         else 100.0
     )
 
@@ -396,9 +432,9 @@ def generar_horario_ortools(
         "avisos": avisos,
         "metricas": {
             "total_bloques": len(horario_resultado),
-            "pct_prioridad_manana": pct_manana,
-            "cumplidas_manana": cumplidas_manana,
-            "total_prio_manana": total_prio_manana,
+            "pct_franja": pct_franja,
+            "cumplidas_franja": cumplidas_franja,
+            "total_con_franja": total_con_franja,
             "reglas_aplicadas": len(reglas_activas or []),
         },
     }
