@@ -37,6 +37,7 @@ from src.database import (
     eliminar_regla,
     guardar_bloqueos_curso,
     guardar_carga_academica,
+    guardar_cursos_profesor,
     guardar_horario,
     guardar_indisponibilidades_profesor,
     guardar_jornada,
@@ -55,6 +56,7 @@ from src.database import (
     listar_reglas,
     mover_bloque_electivo,
     obtener_bloqueos_curso,
+    obtener_cursos_profesor,
     obtener_horario,
     obtener_horario_electivos,
     obtener_indisponibilidades,
@@ -492,9 +494,14 @@ def validar_conflictos_celda(
     bloqueos_cursos_all: list,
     indisp_all: list,
     ignorar_celdas: set = None,
+    cursos_profesor_all: dict = None,
 ) -> list:
     alertas = []
     ignorar = ignorar_celdas or set()
+    if cursos_profesor_all:
+        permitidos = cursos_profesor_all.get(profesor_id, [])
+        if permitidos and curso_id not in permitidos:
+            alertas.append("Este docente no tiene asignado este curso/ciclo en su perfil.")
     if (curso_id, dia, bloque) in set(bloqueos_cursos_all):
         alertas.append(f"El curso tiene bloqueado el {DIAS_SEMANA[dia]} B{bloque} en su matriz.")
     if (profesor_id, dia, bloque) in set(indisp_all):
@@ -518,6 +525,26 @@ def validar_conflictos_celda(
     return alertas
 
 
+def _es_curso_basica(c: dict) -> bool:
+    txt = f"{c.get('nombre', '')} {c.get('nivel_mineduc', '')}".lower()
+    return "básic" in txt or "basic" in txt
+
+
+def _es_curso_media(c: dict) -> bool:
+    txt = f"{c.get('nombre', '')} {c.get('nivel_mineduc', '')}".lower()
+    return "medio" in txt or "media" in txt
+
+
+def _resolver_cursos_por_ciclo(ciclo_sel: str, cursos_manual: list, cursos_todos: list) -> list:
+    if ciclo_sel == "Todos los cursos":
+        return []
+    if ciclo_sel == "Solo Básica":
+        return [c["id"] for c in cursos_todos if _es_curso_basica(c)]
+    if ciclo_sel == "Solo Media":
+        return [c["id"] for c in cursos_todos if _es_curso_media(c)]
+    return [c["id"] for c in cursos_manual]
+
+
 # --- Carga de datos globales ---
 info_jornada = obtener_info_bloques_clase()
 cursos = listar_cursos()
@@ -532,6 +559,8 @@ horario_electivos_actual = obtener_horario_electivos()
 bloqueos_cursos_all = obtener_bloqueos_curso()
 indisp_all = obtener_indisponibilidades()
 jornadas_profesores_all = obtener_jornada_profesor()
+cursos_profesor_all = obtener_cursos_profesor()
+curso_id_to_nom = {c["id"]: c["nombre"] for c in cursos}
 matriz_disponibles = construir_matriz_disponibles_reemplazos(
     profesores=profesores,
     horario=horario_actual,
@@ -720,10 +749,29 @@ with tab_admin:
                     )
 
                 if asignaturas and profesores:
+                    profs_compatibles = [
+                        p for p in profesores
+                        if (not cursos_profesor_all.get(p["id"])) or (cid in cursos_profesor_all.get(p["id"], []))
+                    ]
+                    solo_compat = st.checkbox(
+                        f"Filtrar solo docentes habilitados para {curso_sel_nom} ({len(profs_compatibles)}/{len(profesores)})",
+                        value=bool(profs_compatibles),
+                        key=f"filt_prof_c_{cid}",
+                        help="Muestra solo docentes que tienen este curso semi-asignado o están habilitados para todos los cursos.",
+                    )
+                    opciones_prof_c = profs_compatibles if (solo_compat and profs_compatibles) else profesores
+
+                    def _fmt_prof_curso(p_obj):
+                        c_perm = cursos_profesor_all.get(p_obj["id"], [])
+                        esp = f" ({p_obj['especialidades']})" if p_obj.get("especialidades") else ""
+                        if c_perm and cid not in c_perm:
+                            return f"⚠️ {p_obj['nombre']}{esp} [otro ciclo]"
+                        return f"{p_obj['nombre']}{esp}"
+
                     with st.form(f"form_carga_curso_{cid}"):
-                        f1, f2, f3, f4 = st.columns([2.2, 2.2, 1, 1.2])
+                        f1, f2, f3, f4 = st.columns([2.0, 2.4, 1, 1.2])
                         a_sel = f1.selectbox("Asignatura", asignaturas, format_func=lambda x: x["nombre"])
-                        p_sel = f2.selectbox("Docente", profesores, format_func=lambda x: x["nombre"])
+                        p_sel = f2.selectbox("Docente", opciones_prof_c, format_func=_fmt_prof_curso)
                         h_sem = f3.number_input("Horas/sem", min_value=1, max_value=15, value=4)
                         f4.markdown("<div style='height:28px'></div>", unsafe_allow_html=True)
                         if f4.form_submit_button("Guardar", type="primary", use_container_width=True):
@@ -734,10 +782,12 @@ with tab_admin:
 
                 if cargas_curso:
                     for cg in cargas_curso:
-                        rc1, rc2, rc3, rc4 = st.columns([2.5, 2.3, 1, 0.8])
+                        rc1, rc2, rc3, rc4 = st.columns([2.4, 2.4, 1, 0.8])
                         franja_txt = FRANJA_LABELS.get(cg.get("preferencia_franja", "sin_preferencia"), "")
+                        c_perm_cg = cursos_profesor_all.get(cg["profesor_id"], [])
+                        aviso_ciclo = " ⚠️ _(fuera de sus cursos)_" if (c_perm_cg and cid not in c_perm_cg) else ""
                         rc1.write(f"**{cg['asignatura_nombre']}** · _{franja_txt}_")
-                        rc2.write(f"👩‍🏫 {cg['profesor_nombre']}")
+                        rc2.write(f"👩‍🏫 {cg['profesor_nombre']}{aviso_ciclo}")
                         rc3.write(f"**{cg['horas_semanales']} h/sem**")
                         if rc4.button("🗑️", key=f"del_cg_{cg['id']}", help="Quitar asignatura del curso"):
                             eliminar_carga_academica(cg["id"])
@@ -1072,10 +1122,17 @@ with tab_admin:
                     if saldo < 0
                     else ("✅ Completo" if saldo == 0 else f"🟢 {saldo} libres")
                 )
+                c_ids_p = cursos_profesor_all.get(p["id"], [])
+                cursos_txt_p = (
+                    ", ".join(curso_id_to_nom[cid_p] for cid_p in c_ids_p if cid_p in curso_id_to_nom)
+                    if c_ids_p
+                    else "Todos"
+                )
                 filas_p.append(
                     {
                         "Docente": p["nombre"],
                         "Asignaturas que dicta": p["especialidades"],
+                        "Cursos asignables": cursos_txt_p,
                         "Contrato (h)": p["horas_contrato"],
                         "Tope sala": p["horas_en_sala"],
                         "Asignadas": asig_h,
@@ -1102,6 +1159,16 @@ with tab_admin:
                     "Otras asignaturas (opcional, separadas por coma)",
                     placeholder="Ej. Taller Robótica",
                 )
+                ciclo_new = st.selectbox(
+                    "Cursos semi-asignados (atajo por ciclo)",
+                    options=["Selección manual", "Solo Básica", "Solo Media", "Todos los cursos"],
+                    help="Elige un ciclo rápido (ej. Solo Básica) o selecciona cursos exactos abajo.",
+                )
+                cursos_p_sel = st.multiselect(
+                    "Cursos específicos (si usas Selección manual; vacío = todos)",
+                    options=cursos,
+                    format_func=lambda x: x["nombre"],
+                )
                 dc1, dc2 = st.columns(2)
                 h_cont = dc1.number_input("Contrato (h)", 1, 44, 44)
                 h_sala = dc2.number_input("Tope sala (bloques)", 1, 44, 30)
@@ -1114,7 +1181,11 @@ with tab_admin:
                         todas_esp = list(dict.fromkeys(asigs_p_sel + extras))
                         esp_final = ", ".join(todas_esp)
                         try:
-                            crear_profesor(nom_p, esp_final, int(h_cont), int(h_sala), int(h_nolec), int(max_h))
+                            nuevo_pid = crear_profesor(
+                                nom_p, esp_final, int(h_cont), int(h_sala), int(h_nolec), int(max_h)
+                            )
+                            c_ids_new = _resolver_cursos_por_ciclo(ciclo_new, cursos_p_sel, cursos)
+                            guardar_cursos_profesor(nuevo_pid, c_ids_new)
                             st.success(f"Docente {nom_p} agregado.")
                             st.rerun()
                         except Exception as e:
@@ -1122,20 +1193,22 @@ with tab_admin:
 
         with col_d_der:
             if not profesores:
-                st.info("Agrega tu primer docente a la izquierda para gestionar sus asignaturas, jornada y matriz.")
+                st.info("Agrega tu primer docente a la izquierda para gestionar sus asignaturas, cursos, jornada y matriz.")
             else:
                 p_map = {p["nombre"]: p for p in profesores}
                 p_sel_nom = st.selectbox(
-                    "Selecciona un docente para editar sus asignaturas, llegada/salida y matriz:",
+                    "Selecciona un docente para editar sus asignaturas, cursos asignables, llegada/salida y matriz:",
                     list(p_map.keys()),
                     key="admin_prof_sel",
                 )
                 p_sel = p_map[p_sel_nom]
                 pid = p_sel["id"]
 
-                with st.expander("✏️ Editar asignaturas asignadas, contrato, horas en sala y no lectivas", expanded=False):
+                with st.expander("✏️ Editar asignaturas, cursos semi-asignados, contrato y horas", expanded=False):
                     actuales_lista = [x.strip() for x in p_sel["especialidades"].split(",") if x.strip()]
                     opciones_edit = list(dict.fromkeys(nombres_asigs_disp + actuales_lista))
+                    c_ids_actuales = set(cursos_profesor_all.get(pid, []))
+                    cursos_default_p = [c for c in cursos if c["id"] in c_ids_actuales]
                     with st.form(f"form_edit_prof_{pid}"):
                         e_asigs_sel = st.multiselect(
                             "Asignaturas que puede dictar (una o varias)",
@@ -1143,6 +1216,17 @@ with tab_admin:
                             default=actuales_lista,
                         )
                         e_otras = st.text_input("Agregar otras (opcional, separadas por coma)", value="")
+                        e_ciclo = st.selectbox(
+                            "Atajo de cursos por ciclo",
+                            options=["Selección manual", "Solo Básica", "Solo Media", "Todos los cursos"],
+                            help="Deja 'Selección manual' para usar los cursos elegidos abajo, o elige 'Solo Básica' / 'Solo Media' / 'Todos los cursos'.",
+                        )
+                        e_cursos_sel = st.multiselect(
+                            "Cursos semi-asignados que atiende este docente (vacío = todos)",
+                            options=cursos,
+                            default=cursos_default_p,
+                            format_func=lambda x: x["nombre"],
+                        )
                         ec1, ec2, ec3, ec4 = st.columns(4)
                         e_cont = ec1.number_input("Contrato (h)", 1, 44, int(p_sel["horas_contrato"]))
                         e_sala = ec2.number_input("Tope sala", 1, 44, int(p_sel["horas_en_sala"]))
@@ -1153,6 +1237,8 @@ with tab_admin:
                             extras_e = [x.strip() for x in e_otras.split(",") if x.strip()]
                             esp_e_final = ", ".join(list(dict.fromkeys(e_asigs_sel + extras_e)))
                             actualizar_profesor(pid, esp_e_final, int(e_cont), int(e_sala), int(e_nolec), int(e_maxd))
+                            c_ids_upd = _resolver_cursos_por_ciclo(e_ciclo, e_cursos_sel, cursos)
+                            guardar_cursos_profesor(pid, c_ids_upd)
                             st.success("Docente actualizado.")
                             st.rerun()
                         if b_del.form_submit_button("🗑️ Eliminar", use_container_width=True):
@@ -1538,7 +1624,7 @@ with tab_horarios:
                         )
                         alertas_ed = validar_conflictos_celda(
                             cid_ed, de, be, prof_ed_obj["id"], horario_actual, horario_electivos_actual,
-                            bloqueos_cursos_all, indisp_all, {(cid_ed, de, be)}
+                            bloqueos_cursos_all, indisp_all, {(cid_ed, de, be)}, cursos_profesor_all
                         )
                         for al in alertas_ed:
                             st.warning(f"⚠️ {al}")
@@ -1601,6 +1687,7 @@ with tab_horarios:
                 jornadas_profesores=jornadas_profesores_all,
                 matriz_disponibles=matriz_disponibles,
                 logo_path=LOGO_PATH,
+                cursos_profesor=cursos_profesor_all,
             )
 
             col_pdf, col_xls = st.columns(2)
@@ -1665,6 +1752,7 @@ with tab_reemplazos:
                         "es_electivo": True,
                         "bloque": he["bloque"],
                         "electivo_id": he["electivo_id"],
+                        "curso_ids_obj": he["curso_ids"],
                         "curso_nombre": f"🔀 {cursos_txt}",
                         "asignatura_nombre": f"{he['electivo_nombre']}" + (f" ({sec})" if sec else ""),
                         "especialidad_busqueda": sec or he["electivo_nombre"],
@@ -1679,8 +1767,10 @@ with tab_reemplazos:
             for idx_c, clase in enumerate(clases_afectadas):
                 b = clase["bloque"]
                 hora_txt = info_jornada["horarios"].get(b, "")
+                lbl_b = f"Bloque {b} ({hora_txt})" if hora_txt else f"Bloque {b}"
+                curso_ids_obj = clase.get("curso_ids_obj") or ([clase["curso_id"]] if clase.get("curso_id") else [])
                 with st.expander(
-                    f"Bloque {b} ({hora_txt}) — {clase['curso_nombre']} · {clase['asignatura_nombre']}",
+                    f"{lbl_b} — {clase['curso_nombre']} · {clase['asignatura_nombre']}",
                     expanded=True,
                 ):
                     candidatos = buscar_reemplazos_disponibles(
@@ -1694,6 +1784,8 @@ with tab_reemplazos:
                         horario_electivos=horario_electivos_actual,
                         jornadas_profesores=jornadas_profesores_all,
                         info_jornada=info_jornada,
+                        cursos_profesor=cursos_profesor_all,
+                        curso_objetivo_ids=curso_ids_obj,
                     )
 
                     if not candidatos:
@@ -1703,12 +1795,12 @@ with tab_reemplazos:
                             [
                                 {
                                     "Docente": c["nombre"],
-                                    "Especialidad": c["especialidades"],
-                                    "Jornada hoy": c.get("jornada_hoy", ""),
+                                    "Asignaturas": c["especialidades"],
+                                    "Atiende este curso": "Sí" if c.get("atiende_curso", True) else "Otro ciclo",
                                     "Misma asignatura": "Sí" if c["misma_asignatura"] else "No",
+                                    "Jornada hoy": c.get("jornada_hoy", ""),
                                     "Bloques hoy": f"{c['horas_hoy']} / {c['max_horas_dia']}",
                                     "Sala semana": f"{c['horas_semana']} / {c['horas_en_sala']}",
-                                    "No lectivas": f"{c['horas_no_lectivas']} h",
                                 }
                                 for c in candidatos
                             ]

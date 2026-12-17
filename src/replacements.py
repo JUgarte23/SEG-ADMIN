@@ -53,10 +53,13 @@ def buscar_reemplazos_disponibles(
     horario_electivos: Optional[List[Dict]] = None,
     jornadas_profesores: Optional[Dict[int, Dict[int, Dict]]] = None,
     info_jornada: Optional[Dict] = None,
+    cursos_profesor: Optional[Dict[int, List[int]]] = None,
+    curso_objetivo_ids: Optional[List[int]] = None,
 ) -> List[Dict]:
     """
     Devuelve la lista de profesores disponibles en un (dia, bloque) específico,
-    considerando clases regulares, electivos compartidos, matriz docente y horario de llegada/salida.
+    considerando clases regulares, electivos compartidos, matriz docente, jornada de llegada/salida
+    y cursos semi-asignados por docente.
     """
     indisp_set = set(indisponibilidades)
     bloques_tiempos = _extraer_tiempos_bloques(info_jornada)
@@ -83,6 +86,7 @@ def buscar_reemplazos_disponibles(
 
     candidatos = []
     asig_obj_norm = (asignatura_objetivo or "").strip().lower()
+    obj_cursos_set = set(curso_objetivo_ids or [])
 
     for p in profesores:
         pid = p["id"]
@@ -109,6 +113,12 @@ def buscar_reemplazos_disponibles(
                 for e in especialidades_lista
             )
         )
+        cursos_permitidos = (cursos_profesor or {}).get(pid, [])
+        if not obj_cursos_set or not cursos_permitidos:
+            atiende_curso = True
+        else:
+            atiende_curso = bool(obj_cursos_set.intersection(cursos_permitidos))
+
         horas_hoy = horas_por_profe_ese_dia[pid]
         en_colegio_hoy = horas_hoy > 0 or presente
         supera_tope_diario = horas_hoy >= p["max_horas_dia"]
@@ -118,6 +128,7 @@ def buscar_reemplazos_disponibles(
                 "profesor_id": pid,
                 "nombre": p["nombre"],
                 "especialidades": p["especialidades"],
+                "atiende_curso": atiende_curso,
                 "misma_asignatura": misma_asignatura,
                 "en_colegio_hoy": en_colegio_hoy,
                 "jornada_hoy": jornada_txt,
@@ -132,6 +143,7 @@ def buscar_reemplazos_disponibles(
 
     candidatos.sort(
         key=lambda c: (
+            not c["atiende_curso"],
             not c["misma_asignatura"],
             c["supera_tope_diario"],
             not c["en_colegio_hoy"],

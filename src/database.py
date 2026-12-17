@@ -139,6 +139,15 @@ def init_db() -> None:
                 FOREIGN KEY (profesor_id) REFERENCES profesores(id) ON DELETE CASCADE
             );
 
+            CREATE TABLE IF NOT EXISTS profesor_cursos (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                profesor_id INTEGER NOT NULL,
+                curso_id INTEGER NOT NULL,
+                UNIQUE(profesor_id, curso_id),
+                FOREIGN KEY (profesor_id) REFERENCES profesores(id) ON DELETE CASCADE,
+                FOREIGN KEY (curso_id) REFERENCES cursos(id) ON DELETE CASCADE
+            );
+
             CREATE TABLE IF NOT EXISTS jornada_profesor (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 profesor_id INTEGER NOT NULL,
@@ -288,6 +297,7 @@ def limpiar_todo() -> None:
             DELETE FROM electivos;
             DELETE FROM reglas_personalizadas;
             DELETE FROM carga_academica;
+            DELETE FROM profesor_cursos;
             DELETE FROM jornada_profesor;
             DELETE FROM indisponibilidad_profesor;
             DELETE FROM bloqueo_curso;
@@ -395,6 +405,18 @@ def cargar_datos_ejemplo() -> None:
                 "INSERT INTO indisponibilidad_profesor (profesor_id, dia, bloque) VALUES (?, ?, ?)",
                 (prof_ids["Camila Rojas"], 4, b),
             )
+
+        # Ejemplo cursos semi-asignados por docente (ej. Matemática Básica vs. Matemática Media)
+        cursos_semi_ejemplo = {
+            "Camila Rojas": ["7° Básico A", "8° Básico A"],
+            "Diego Morales": ["1° Medio A", "1° Medio B"],
+        }
+        for p_nom, lista_c in cursos_semi_ejemplo.items():
+            for c_nom in lista_c:
+                conn.execute(
+                    "INSERT INTO profesor_cursos (profesor_id, curso_id) VALUES (?, ?)",
+                    (prof_ids[p_nom], curso_ids[c_nom]),
+                )
 
         cargas = [
             # 7° Básico A (36 hrs sobre 38 bloques habilitados)
@@ -715,9 +737,9 @@ def crear_profesor(
     horas_en_sala: int,
     horas_no_lectivas: int,
     max_horas_dia: int,
-) -> None:
+) -> int:
     with get_connection() as conn:
-        conn.execute(
+        cur = conn.execute(
             """
             INSERT INTO profesores (
                 nombre, especialidades, horas_contrato, horas_en_sala, horas_no_lectivas, max_horas_dia
@@ -732,6 +754,7 @@ def crear_profesor(
                 int(max_horas_dia),
             ),
         )
+        return int(cur.lastrowid)
 
 
 def actualizar_profesor(
@@ -763,6 +786,33 @@ def actualizar_profesor(
 def eliminar_profesor(profesor_id: int) -> None:
     with get_connection() as conn:
         conn.execute("DELETE FROM profesores WHERE id = ?", (profesor_id,))
+
+
+def obtener_cursos_profesor(profesor_id: Optional[int] = None) -> Dict[int, List[int]]:
+    """Devuelve {profesor_id: [curso_id, ...]} con los cursos semi-asignados/permitidos. Lista vacía = todos."""
+    with get_connection() as conn:
+        if profesor_id is not None:
+            rows = conn.execute(
+                "SELECT profesor_id, curso_id FROM profesor_cursos WHERE profesor_id = ?",
+                (profesor_id,),
+            ).fetchall()
+        else:
+            rows = conn.execute("SELECT profesor_id, curso_id FROM profesor_cursos").fetchall()
+    resultado: Dict[int, List[int]] = {}
+    for r in rows:
+        resultado.setdefault(r["profesor_id"], []).append(r["curso_id"])
+    return resultado
+
+
+def guardar_cursos_profesor(profesor_id: int, curso_ids: List[int]) -> None:
+    """Guarda los cursos semi-asignados a un docente (lista vacía significa todos los cursos)."""
+    with get_connection() as conn:
+        conn.execute("DELETE FROM profesor_cursos WHERE profesor_id = ?", (profesor_id,))
+        for cid in dict.fromkeys(int(c) for c in curso_ids):
+            conn.execute(
+                "INSERT INTO profesor_cursos (profesor_id, curso_id) VALUES (?, ?)",
+                (profesor_id, cid),
+            )
 
 
 def obtener_indisponibilidades(profesor_id: Optional[int] = None) -> List[Tuple[int, int, int]]:

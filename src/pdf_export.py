@@ -178,6 +178,7 @@ def generar_pdf_entregable(
     jornadas_profesores: Dict[int, Dict[int, Dict]],
     matriz_disponibles: Dict[int, Dict[int, List[Dict]]],
     logo_path: Optional[Path] = None,
+    cursos_profesor: Optional[Dict[int, List[int]]] = None,
 ) -> bytes:
     """
     Genera un entregable PDF profesional de Fundación SEG en formato horizontal.
@@ -370,9 +371,16 @@ def generar_pdf_entregable(
                     )
                     total_h += 1
 
+            cursos_id_nom = {c["id"]: c["nombre"] for c in cursos}
+            c_ids_p = (cursos_profesor or {}).get(pid, [])
+            cursos_asig_txt = (
+                ", ".join(cursos_id_nom[cid_p] for cid_p in c_ids_p if cid_p in cursos_id_nom)
+                if c_ids_p
+                else "Todos"
+            )
             sub = (
-                f"Fundación SEG · Horario Docente · Especialidad: {p['especialidades'] or 'General'} · "
-                f"Contrato: {p['horas_contrato']}h | Sala: {total_h}/{p['horas_en_sala']} | "
+                f"Fundación SEG · Horario Docente · Asignaturas: {p['especialidades'] or 'General'} · "
+                f"Cursos: {cursos_asig_txt} · Contrato: {p['horas_contrato']}h | Sala: {total_h}/{p['horas_en_sala']} | "
                 f"No lectivas: {p['horas_no_lectivas']}h · Emitido el {fecha_hoy}"
             )
             story.extend(_encabezado_pagina(f"Docente — {p['nombre']}", sub, logo_path, ancho, styles))
