@@ -1952,20 +1952,40 @@ with tab_generar:
         f"**{len(electivos)} franja(s) de electivos compartidos**, las **prioridades temprano/tarde** y **{len(reglas_activas)} regla(s) IA activa(s)**."
     )
 
-    c1, c2, c3 = st.columns(3)
+    c1, c2, c3, c4 = st.columns(4)
     factor_franja = c1.slider(
-        "Peso global de prioridades temprano/tarde",
+        "Peso prioridades temprano/tarde",
         min_value=0.0,
         max_value=2.0,
         value=1.0,
         step=0.25,
         help="Multiplica la importancia de las prioridades flexibles configuradas en Asignaturas y Electivos.",
     )
-    peso_doble = c2.slider("Bloques dobles seguidos (sin recreo entre medio)", 0, 20, 6)
-    peso_compacto = c3.slider("Compactar horario docente (menos ventanas)", 0, 20, 4)
+    peso_doble = c2.slider(
+        "Bloques dobles seguidos (90 min)",
+        0,
+        20,
+        6,
+        help="Prioriza juntar 2 bloques seguidos de la misma asignatura sin recreo ni almuerzo entre medio.",
+    )
+    peso_compacto = c3.slider(
+        "Compactar horario docente",
+        0,
+        20,
+        4,
+        help="Reduce las ventanas o bloques muertos entre la primera y la última clase del día de cada docente.",
+    )
+    tiempo_limite = c4.slider(
+        "Tiempo límite de búsqueda (seg)",
+        min_value=10,
+        max_value=120,
+        value=30,
+        step=5,
+        help="Si tienes muchos cursos y docentes, sube este límite a 60–120 s para dar más tiempo al optimizador.",
+    )
 
     if st.button("🚀 Generar Horario Óptimo", type="primary"):
-        with st.spinner("Calculando horario sin topes con OR-Tools..."):
+        with st.spinner("Calculando horario sin topes con OR-Tools (y diagnosticando si hay conflictos)..."):
             res = generar_horario_ortools(
                 cargas=cargas,
                 indisponibilidades=indisp_all,
@@ -1976,10 +1996,21 @@ with tab_generar:
                 factor_prioridad_franja=factor_franja,
                 peso_bloque_doble=peso_doble,
                 peso_compacto_profesor=peso_compacto,
+                tiempo_limite_seg=int(tiempo_limite),
             )
 
         if not res["ok"]:
-            st.error(res["mensaje"])
+            estado_f = res.get("estado_fallo", "infactible")
+            if estado_f == "timeout":
+                st.warning(res["mensaje"])
+            else:
+                st.error(res["mensaje"])
+            diag = res.get("diagnostico") or []
+            if diag:
+                with st.container(border=True):
+                    st.markdown("#### 🔍 Diagnóstico detallado de lo que está fallando")
+                    for item_d in diag:
+                        st.markdown(f"- {item_d}")
         else:
             guardar_horario(res["horario"], res.get("horario_electivos", []))
             m = res["metricas"]

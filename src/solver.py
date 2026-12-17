@@ -14,17 +14,41 @@ PESOS_INTENSIDAD = {
 }
 
 
+def _obtener_ventana_almuerzo(info_jornada: Optional[Dict], bloques: List[int]) -> List[int]:
+    if not info_jornada:
+        return []
+    alm_dif = bool(info_jornada.get("almuerzo_diferenciado"))
+    b_alm_b = info_jornada.get("bloque_almuerzo_basica")
+    b_alm_m = info_jornada.get("bloque_almuerzo_media")
+    tiene_pausa_fija = any(
+        it.get("tipo") == "almuerzo" for it in info_jornada.get("jornada", [])
+    )
+    if alm_dif and b_alm_b in bloques and b_alm_m in bloques and b_alm_b != b_alm_m:
+        return [b_alm_b, b_alm_m]
+    if not tiene_pausa_fija and len(bloques) >= 2:
+        cand = [b for b in (7, 8) if b in bloques]
+        if len(cand) < 2:
+            mitad = len(bloques) // 2
+            cand = bloques[max(0, mitad - 1) : mitad + 1]
+        return cand
+    return []
+
+
 def validar_factibilidad_previa(
     cargas: List[Dict],
     indisponibilidades: Set[Tuple[int, int, int]],
     bloqueos_curso: Set[Tuple[int, int, int]],
     bloques: List[int],
     electivos: Optional[List[Dict]] = None,
+    info_jornada: Optional[Dict] = None,
 ) -> List[str]:
-    """Detecta problemas obvios antes de correr el solver para dar mensajes claros."""
+    """Detecta problemas obvios y cuellos de botella exactos antes de correr el solver."""
     errores = []
     total_bloques_semana = len(DIAS_SEMANA) * len(bloques)
     bloques_set = set(bloques)
+    bloques_manana = set((info_jornada or {}).get("bloques_manana", set()))
+    bloques_tarde = {b for b in bloques if b not in bloques_manana}
+    ventana_alm = _obtener_ventana_almuerzo(info_jornada, bloques)
 
     horas_por_curso = defaultdict(int)
     horas_por_profe = defaultdict(int)
@@ -33,11 +57,43 @@ def validar_factibilidad_previa(
     nombre_profe = {}
 
     for c in cargas:
-        horas_por_curso[c["curso_id"]] += c["horas_semanales"]
-        horas_por_profe[c["profesor_id"]] += c["horas_semanales"]
-        max_dia_profe[c["profesor_id"]] = c["max_horas_dia"]
-        nombre_curso[c["curso_id"]] = c["curso_nombre"]
-        nombre_profe[c["profesor_id"]] = c["profesor_nombre"]
+        cid = c["curso_id"]
+        pid = c["profesor_id"]
+        h_c = int(c["horas_semanales"])
+        horas_por_curso[cid] += h_c
+        horas_por_profe[pid] += h_c
+        max_dia_profe[pid] = int(c["max_horas_dia"])
+        nombre_curso[cid] = c["curso_nombre"]
+        nombre_profe[pid] = c["profesor_nombre"]
+
+        # Revisar intersección Curso ∩ Docente + tope 2 bloques/día por asignatura + franja estricta
+        franja = c.get("preferencia_franja") or (
+            "temprano" if c.get("prioridad_manana") else "sin_preferencia"
+        )
+        intensidad = int(c.get("intensidad_franja", 2))
+        bloques_validos_c = bloques
+        if franja == "temprano" and intensidad >= 4 and bloques_manana:
+            bloques_validos_c = [b for b in bloques if b in bloques_manana]
+        elif franja == "tarde" and intensidad >= 4 and bloques_tarde:
+            bloques_validos_c = [b for b in bloques if b in bloques_tarde]
+
+        cap_carga = 0
+        dias_con_espacio = 0
+        for d in range(len(DIAS_SEMANA)):
+            libres_d = [
+                b for b in bloques_validos_c
+                if (cid, d, b) not in bloqueos_curso and (pid, d, b) not in indisponibilidades
+            ]
+            if libres_d:
+                dias_con_espacio += 1
+                cap_carga += min(2, len(libres_d))
+        if h_c > cap_carga:
+            nota_est = f" (prioridad '{franja}' en modo Estricta)" if (intensidad >= 4 and franja != "sin_preferencia") else ""
+            errores.append(
+                f"[Carga imposible] {c['curso_nombre']} — {c['asignatura_nombre']} ({c['profesor_nombre']}): "
+                f"pide {h_c} h/sem, pero con máximo 2 bloq/día y las matrices actuales solo caben {cap_carga} bloque(s) "
+                f"en {dias_con_espacio} día(s) en común{nota_est}."
+            )
 
     for el in (electivos or []):
         h_el = int(el.get("horas_semanales", 0))
@@ -54,20 +110,24 @@ def validar_factibilidad_previa(
         for p in docentes_el:
             pid = p["profesor_id"]
             horas_por_profe[pid] += h_el
-            max_dia_profe[pid] = p.get("max_horas_dia", 6)
+            max_dia_profe[pid] = int(p.get("max_horas_dia", 6))
             nombre_profe[pid] = p["profesor_nombre"]
 
-        # Verificar bloques disponibles en común entre todos los cursos y docentes del electivo
+        cap_el = 0
         bloques_comunes = 0
         for d in range(len(DIAS_SEMANA)):
+            libres_d = 0
             for b in bloques:
                 curso_bloq = any((c["curso_id"], d, b) in bloqueos_curso for c in cursos_el)
                 prof_bloq = any((p["profesor_id"], d, b) in indisponibilidades for p in docentes_el)
                 if not curso_bloq and not prof_bloq:
-                    bloques_comunes += 1
-        if h_el > bloques_comunes:
+                    libres_d += 1
+            bloques_comunes += libres_d
+            cap_el += min(2, libres_d)
+        if h_el > bloques_comunes or h_el > cap_el:
             errores.append(
-                f"El electivo '{el['nombre']}' requiere {h_el} bloques semanales, pero sus cursos y docentes solo coinciden en {bloques_comunes} bloques disponibles en común."
+                f"[Electivo sin espacio] '{el['nombre']}' pide {h_el} h/sem, pero sus cursos y docentes solo coinciden en "
+                f"{bloques_comunes} bloques comunes (máx. {cap_el} respetando 2 bloq/día)."
             )
 
     for cid, h in horas_por_curso.items():
@@ -75,25 +135,278 @@ def validar_factibilidad_previa(
         disp_c = total_bloques_semana - bloq_c
         if h > disp_c:
             errores.append(
-                f"El curso {nombre_curso[cid]} tiene {h} horas asignadas (incluyendo electivos), pero solo tiene {disp_c} bloques habilitados en su matriz semanal."
+                f"[Curso sobrecargado] {nombre_curso[cid]} tiene {h} horas asignadas (incl. electivos), "
+                f"pero solo {disp_c} bloques habilitados en su matriz semanal (faltan {h - disp_c})."
             )
 
     for pid, h in horas_por_profe.items():
-        bloqueados = sum(
-            1 for (p, _, b) in indisponibilidades if p == pid and b in bloques_set
-        )
-        disponibles = total_bloques_semana - bloqueados
-        if h > disponibles:
+        cap_real_semana = 0
+        dias_habiles = 0
+        total_disp_matriz = 0
+        for d in range(len(DIAS_SEMANA)):
+            disp_d = [b for b in bloques if (pid, d, b) not in indisponibilidades]
+            total_disp_matriz += len(disp_d)
+            if disp_d:
+                dias_habiles += 1
+            efectivo_d = len(disp_d)
+            if len(ventana_alm) >= 2 and all(ba in disp_d for ba in ventana_alm):
+                efectivo_d -= 1  # Al menos 1 bloque libre para almuerzo
+            cap_real_semana += min(max_dia_profe[pid], efectivo_d)
+        if h > total_disp_matriz:
             errores.append(
-                f"{nombre_profe[pid]} tiene {h} horas asignadas (incluyendo electivos), pero solo {disponibles} bloques habilitados en su matriz docente."
+                f"[Docente sin disponibilidad] {nombre_profe[pid]} tiene {h} h/sem asignadas, pero solo "
+                f"{total_disp_matriz} bloques de clase habilitados en su matriz/jornada (faltan {h - total_disp_matriz})."
             )
-        capacidad_max_diaria = max_dia_profe[pid] * len(DIAS_SEMANA)
-        if h > capacidad_max_diaria:
+        elif h > cap_real_semana:
             errores.append(
-                f"{nombre_profe[pid]} tiene {h} horas asignadas, superando su máximo semanal según tope diario ({max_dia_profe[pid]} hrs/día × {len(DIAS_SEMANA)} días = {capacidad_max_diaria})."
+                f"[Tope diario / almuerzo docente] {nombre_profe[pid]} tiene {h} h/sem asignadas, pero su capacidad real "
+                f"es {cap_real_semana} bloq/sem ({dias_habiles} días habilitados, Máx/día = {max_dia_profe[pid]} y 1 bloque de almuerzo). "
+                f"Sube su Máx/día en Docentes o amplía su matriz."
             )
 
     return errores
+
+
+def _diagnosticar_infactibilidad_ortools(
+    cargas: List[Dict],
+    electivos_validos: List[Dict],
+    indisp_set: Set[Tuple[int, int, int]],
+    bloq_curso_set: Set[Tuple[int, int, int]],
+    bloques: List[int],
+    bloques_manana: Set[int],
+    bloques_tarde: Set[int],
+    ventana_almuerzo: List[int],
+    cargas_por_curso: Dict[int, List[Dict]],
+    cargas_por_profesor: Dict[int, List[Dict]],
+    electivos_por_curso: Dict[int, List[Dict]],
+    electivos_por_profesor: Dict[int, List[Dict]],
+    max_horas_profesor: Dict[int, int],
+    todos_cursos_ids: Set[int],
+    todos_profes_ids: Set[int],
+    reglas_activas: Optional[List[Dict]] = None,
+) -> List[str]:
+    """
+    Ejecuta un modelo relajado rápido (~6s) para identificar exactamente qué restricciones
+    (profesor, curso, asignatura, día o regla) están causando la infactibilidad.
+    """
+    dias = list(range(len(DIAS_SEMANA)))
+    m = cp_model.CpModel()
+    penalizaciones = []
+
+    nombre_profe = {}
+    nombre_curso = {}
+    for c in cargas:
+        nombre_profe[c["profesor_id"]] = c["profesor_nombre"]
+        nombre_curso[c["curso_id"]] = c["curso_nombre"]
+    for el in electivos_validos:
+        for cu in el["cursos"]:
+            nombre_curso[cu["curso_id"]] = cu["curso_nombre"]
+        for pr in el["docentes"]:
+            nombre_profe[pr["profesor_id"]] = pr["profesor_nombre"]
+
+    x = {(c["id"], d, b): m.NewBoolVar(f"dx_{c['id']}_{d}_{b}") for c in cargas for d in dias for b in bloques}
+    y = {(el["id"], d, b): m.NewBoolVar(f"dy_{el['id']}_{d}_{b}") for el in electivos_validos for d in dias for b in bloques}
+
+    # 1. Cero topes por curso y por profesor (siempre duros)
+    for cid in todos_cursos_ids:
+        lc, le = cargas_por_curso[cid], electivos_por_curso[cid]
+        for d in dias:
+            for b in bloques:
+                m.Add(sum(x[(c["id"], d, b)] for c in lc) + sum(y[(el["id"], d, b)] for el in le) <= 1)
+    for pid in todos_profes_ids:
+        lc, le = cargas_por_profesor[pid], electivos_por_profesor[pid]
+        for d in dias:
+            for b in bloques:
+                m.Add(sum(x[(c["id"], d, b)] for c in lc) + sum(y[(el["id"], d, b)] for el in le) <= 1)
+
+    # 2. Horas semanales con holgura muy cara (si no caben ni relajando lo demás)
+    slack_horas_c = {}
+    for c in cargas:
+        sh = m.NewIntVar(0, int(c["horas_semanales"]), f"dsh_c{c['id']}")
+        m.Add(sum(x[(c["id"], d, b)] for d in dias for b in bloques) + sh == int(c["horas_semanales"]))
+        slack_horas_c[c["id"]] = (sh, c)
+        penalizaciones.append(250 * sh)
+    slack_horas_e = {}
+    for el in electivos_validos:
+        sh = m.NewIntVar(0, int(el["horas_semanales"]), f"dsh_e{el['id']}")
+        m.Add(sum(y[(el["id"], d, b)] for d in dias for b in bloques) + sh == int(el["horas_semanales"]))
+        slack_horas_e[el["id"]] = (sh, el)
+        penalizaciones.append(250 * sh)
+
+    # 3. Indisponibilidades docentes (peso 40) y bloqueos de curso (peso 60)
+    viol_indisp = {}
+    for pid in todos_profes_ids:
+        lc, le = cargas_por_profesor[pid], electivos_por_profesor[pid]
+        for d in dias:
+            for b in bloques:
+                if (pid, d, b) in indisp_set:
+                    v = m.NewBoolVar(f"dvi_{pid}_{d}_{b}")
+                    m.Add(sum(x[(c["id"], d, b)] for c in lc) + sum(y[(el["id"], d, b)] for el in le) <= v)
+                    viol_indisp[(pid, d, b)] = v
+                    penalizaciones.append(40 * v)
+
+    viol_bloq_c = {}
+    for cid in todos_cursos_ids:
+        lc, le = cargas_por_curso[cid], electivos_por_curso[cid]
+        for d in dias:
+            for b in bloques:
+                if (cid, d, b) in bloq_curso_set:
+                    v = m.NewBoolVar(f"dvc_{cid}_{d}_{b}")
+                    m.Add(sum(x[(c["id"], d, b)] for c in lc) + sum(y[(el["id"], d, b)] for el in le) <= v)
+                    viol_bloq_c[(cid, d, b)] = v
+                    penalizaciones.append(60 * v)
+
+    # 4. Tope máximo diario docente (peso 10) y almuerzo docente (peso 25)
+    slack_max_dia = {}
+    slack_alm = {}
+    for pid in todos_profes_ids:
+        lc, le = cargas_por_profesor[pid], electivos_por_profesor[pid]
+        for d in dias:
+            sm = m.NewIntVar(0, len(bloques), f"dsm_{pid}_{d}")
+            m.Add(
+                sum(x[(c["id"], d, b)] for c in lc for b in bloques)
+                + sum(y[(el["id"], d, b)] for el in le for b in bloques)
+                <= max_horas_profesor[pid] + sm
+            )
+            slack_max_dia[(pid, d)] = sm
+            penalizaciones.append(10 * sm)
+            if len(ventana_almuerzo) >= 2:
+                sa = m.NewBoolVar(f"dsa_{pid}_{d}")
+                m.Add(
+                    sum(x[(c["id"], d, ba)] for c in lc for ba in ventana_almuerzo)
+                    + sum(y[(el["id"], d, ba)] for el in le for ba in ventana_almuerzo)
+                    <= (len(ventana_almuerzo) - 1) + sa
+                )
+                slack_alm[(pid, d)] = sa
+                penalizaciones.append(25 * sa)
+
+    # 5. Máximo 2 bloques/día de la misma asignatura o electivo (peso 12)
+    slack_max2_c = {}
+    for c in cargas:
+        for d in dias:
+            s2 = m.NewIntVar(0, len(bloques), f"ds2_c{c['id']}_{d}")
+            m.Add(sum(x[(c["id"], d, b)] for b in bloques) <= 2 + s2)
+            slack_max2_c[(c["id"], d)] = (s2, c)
+            penalizaciones.append(12 * s2)
+    slack_max2_e = {}
+    for el in electivos_validos:
+        for d in dias:
+            s2 = m.NewIntVar(0, len(bloques), f"ds2_e{el['id']}_{d}")
+            m.Add(sum(y[(el["id"], d, b)] for b in bloques) <= 2 + s2)
+            slack_max2_e[(el["id"], d)] = (s2, el)
+            penalizaciones.append(12 * s2)
+
+    # 6. Prioridades en modo Estricta (peso 15)
+    viol_estricta = {}
+    for c in cargas:
+        franja = c.get("preferencia_franja") or ("temprano" if c.get("prioridad_manana") else "sin_preferencia")
+        if int(c.get("intensidad_franja", 2)) >= 4 and franja in ("temprano", "tarde"):
+            obj_b = bloques_manana if franja == "temprano" else bloques_tarde
+            prohib = [b for b in bloques if b not in obj_b]
+            if prohib:
+                ve = m.NewIntVar(0, int(c["horas_semanales"]), f"dve_c{c['id']}")
+                m.Add(sum(x[(c["id"], d, b)] for d in dias for b in prohib) == ve)
+                viol_estricta[c["id"]] = (ve, c, franja)
+                penalizaciones.append(15 * ve)
+
+    m.Minimize(sum(penalizaciones))
+    s_diag = cp_model.CpSolver()
+    s_diag.parameters.max_time_in_seconds = 6.0
+    s_diag.parameters.num_search_workers = 4
+    st_diag = s_diag.Solve(m)
+
+    hallazgos = []
+    if st_diag not in (cp_model.OPTIMAL, cp_model.FEASIBLE):
+        return [
+            "Incluso relajando restricciones secundarias no se pudo resolver el diagnóstico en 6s. "
+            "Revisa si hay reglas IA duras contradictorias o exceso de horas en cursos/docentes."
+        ]
+
+    # Reportar violaciones encontradas
+    for _, (sh, c) in slack_horas_c.items():
+        val = s_diag.Value(sh)
+        if val > 0:
+            hallazgos.append(
+                f"❌ **Horas sin cabida:** {c['curso_nombre']} — {c['asignatura_nombre']} ({c['profesor_nombre']}) "
+                f"quedó con **{val}** bloque(s) sin poder asignarse."
+            )
+    for _, (sh, el) in slack_horas_e.items():
+        val = s_diag.Value(sh)
+        if val > 0:
+            hallazgos.append(
+                f"❌ **Electivo sin cabida:** '{el['nombre']}' quedó con **{val}** bloque(s) sin poder asignarse."
+            )
+
+    por_profe_maxd = defaultdict(list)
+    for (pid, d), sm in slack_max_dia.items():
+        val = s_diag.Value(sm)
+        if val > 0:
+            por_profe_maxd[pid].append(f"{DIAS_SEMANA[d]} ({max_horas_profesor[pid] + val} bloq)")
+    for pid, det in por_profe_maxd.items():
+        hallazgos.append(
+            f"👩‍🏫 **Tope Máx/día muy bajo:** **{nombre_profe.get(pid, pid)}** (Máx/día = {max_horas_profesor[pid]}) "
+            f"necesita más bloques el {', '.join(det)}. Sube su `Máx/día` en Docentes."
+        )
+
+    por_profe_alm = defaultdict(list)
+    for (pid, d), sa in slack_alm.items():
+        if s_diag.Value(sa) > 0:
+            por_profe_alm[pid].append(DIAS_SEMANA[d])
+    for pid, dias_a in por_profe_alm.items():
+        hallazgos.append(
+            f"🍽️ **Conflicto de almuerzo docente:** **{nombre_profe.get(pid, pid)}** necesita dictar en ambos turnos "
+            f"de almuerzo ({', '.join(f'B{ba}' for ba in ventana_almuerzo)}) el {', '.join(dias_a)} para calzar su carga."
+        )
+
+    for (_, d), (s2, c) in slack_max2_c.items():
+        val = s_diag.Value(s2)
+        if val > 0:
+            hallazgos.append(
+                f"📚 **Tope 2 bloques/día por ramo:** {c['curso_nombre']} — {c['asignatura_nombre']} ({c['profesor_nombre']}) "
+                f"necesitó {2 + val} bloques el {DIAS_SEMANA[d]}."
+            )
+    for (_, d), (s2, el) in slack_max2_e.items():
+        val = s_diag.Value(s2)
+        if val > 0:
+            hallazgos.append(
+                f"🔀 **Tope 2 bloques/día electivo:** '{el['nombre']}' necesitó {2 + val} bloques el {DIAS_SEMANA[d]}."
+            )
+
+    por_profe_ind = defaultdict(list)
+    for (pid, d, b), v in viol_indisp.items():
+        if s_diag.Value(v) > 0:
+            por_profe_ind[pid].append(f"{DIAS_SEMANA[d][:3]} B{b}")
+    for pid, celdas in por_profe_ind.items():
+        hallazgos.append(
+            f"🚫 **Matriz/jornada docente demasiado cerrada:** **{nombre_profe.get(pid, pid)}** requiere abrir "
+            f"{len(celdas)} bloque(s): {', '.join(celdas[:8])}{'...' if len(celdas) > 8 else ''}."
+        )
+
+    por_curso_bloq = defaultdict(list)
+    for (cid, d, b), v in viol_bloq_c.items():
+        if s_diag.Value(v) > 0:
+            por_curso_bloq[cid].append(f"{DIAS_SEMANA[d][:3]} B{b}")
+    for cid, celdas in por_curso_bloq.items():
+        hallazgos.append(
+            f"🎓 **Matriz de curso demasiado cerrada:** **{nombre_curso.get(cid, cid)}** requiere abrir "
+            f"{len(celdas)} bloque(s): {', '.join(celdas[:8])}{'...' if len(celdas) > 8 else ''}."
+        )
+
+    for _, (ve, c, franja) in viol_estricta.items():
+        val = s_diag.Value(ve)
+        if val > 0:
+            hallazgos.append(
+                f"⏰ **Prioridad Estricta conflictiva:** {c['asignatura_nombre']} en {c['curso_nombre']} tiene prioridad "
+                f"'{franja}' en modo **Estricta**, pero {val} bloque(s) no cupieron en esa franja. Bájala a 'Alta' o 'Media'."
+            )
+
+    if not hallazgos and reglas_activas:
+        n_duras = sum(1 for r in reglas_activas if r.get("activa") and r.get("es_dura"))
+        hallazgos.append(
+            f"🤖 **Reglas IA duras en conflicto:** Sin las reglas IA el horario sí es factible; revisa tus {n_duras} regla(s) IA en modo Obligatoria."
+        )
+
+    return hallazgos
 
 
 def _aplicar_reglas_personalizadas(
@@ -309,10 +622,16 @@ def generar_horario_ortools(
     bloq_curso_set = set(bloqueos_curso or [])
 
     errores_previos = validar_factibilidad_previa(
-        cargas, indisp_set, bloq_curso_set, bloques, electivos_validos
+        cargas, indisp_set, bloq_curso_set, bloques, electivos_validos, info_jornada
     )
     if errores_previos:
-        return {"ok": False, "mensaje": "\n".join(errores_previos)}
+        return {
+            "ok": False,
+            "estado_fallo": "previo",
+            "mensaje": f"Se detectaron {len(errores_previos)} problema(s) de capacidad antes de optimizar:",
+            "diagnostico": errores_previos,
+            "duracion": 0.0,
+        }
 
     inicio = time.time()
     model = cp_model.CpModel()
@@ -573,13 +892,47 @@ def generar_horario_ortools(
     duracion = round(time.time() - inicio, 2)
 
     if status not in (cp_model.OPTIMAL, cp_model.FEASIBLE):
+        if status == cp_model.INFEASIBLE:
+            diag = _diagnosticar_infactibilidad_ortools(
+                cargas=cargas,
+                electivos_validos=electivos_validos,
+                indisp_set=indisp_set,
+                bloq_curso_set=bloq_curso_set,
+                bloques=bloques,
+                bloques_manana=bloques_manana,
+                bloques_tarde=bloques_tarde,
+                ventana_almuerzo=ventana_almuerzo,
+                cargas_por_curso=cargas_por_curso,
+                cargas_por_profesor=cargas_por_profesor,
+                electivos_por_curso=electivos_por_curso,
+                electivos_por_profesor=electivos_por_profesor,
+                max_horas_profesor=max_horas_profesor,
+                todos_cursos_ids=todos_cursos_ids,
+                todos_profes_ids=todos_profes_ids,
+                reglas_activas=reglas_activas,
+            )
+            return {
+                "ok": False,
+                "estado_fallo": "infactible",
+                "mensaje": (
+                    f"El horario es matemáticamente INFACTIBLE ({duracion} s): existe al menos un conflicto entre "
+                    "las restricciones actuales. Revisa el diagnóstico exacto abajo:"
+                ),
+                "diagnostico": diag,
+                "duracion": duracion,
+            }
         return {
             "ok": False,
+            "estado_fallo": "timeout",
             "mensaje": (
-                "No se encontró un horario factible con las restricciones actuales. "
-                "Revisa las matrices de bloqueo (cursos o docentes), la disponibilidad común de los electivos, "
-                "si alguna prioridad está en modo 'Estricta' o si hay reglas duras en conflicto."
+                f"Se agotó el tiempo límite ({tiempo_limite_seg} s) sin alcanzar una solución factible todavía "
+                "(no está demostrado que sea imposible). Prueba subir el tiempo límite de búsqueda a 45–90 s "
+                "o bajar temporalmente el peso de compactación/bloques dobles."
             ),
+            "diagnostico": [
+                "⏱️ Con muchos cursos y docentes, un límite corto puede no alcanzar para encontrar la primera solución válida.",
+                "💡 Aumenta el slider **Tiempo límite de búsqueda (seg)** a 45–90 s y vuelve a presionar Generar.",
+            ],
             "duracion": duracion,
         }
 
