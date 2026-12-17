@@ -29,7 +29,6 @@ def validar_factibilidad_previa(
     horas_por_curso = defaultdict(int)
     horas_por_profe = defaultdict(int)
     max_dia_profe = {}
-    tope_sala_profe = {}
     nombre_curso = {}
     nombre_profe = {}
 
@@ -37,7 +36,6 @@ def validar_factibilidad_previa(
         horas_por_curso[c["curso_id"]] += c["horas_semanales"]
         horas_por_profe[c["profesor_id"]] += c["horas_semanales"]
         max_dia_profe[c["profesor_id"]] = c["max_horas_dia"]
-        tope_sala_profe[c["profesor_id"]] = c.get("horas_en_sala", 40)
         nombre_curso[c["curso_id"]] = c["curso_nombre"]
         nombre_profe[c["profesor_id"]] = c["profesor_nombre"]
 
@@ -57,7 +55,6 @@ def validar_factibilidad_previa(
             pid = p["profesor_id"]
             horas_por_profe[pid] += h_el
             max_dia_profe[pid] = p.get("max_horas_dia", 6)
-            tope_sala_profe[pid] = p.get("horas_en_sala", 40)
             nombre_profe[pid] = p["profesor_nombre"]
 
         # Verificar bloques disponibles en común entre todos los cursos y docentes del electivo
@@ -82,10 +79,6 @@ def validar_factibilidad_previa(
             )
 
     for pid, h in horas_por_profe.items():
-        if h > tope_sala_profe[pid]:
-            errores.append(
-                f"{nombre_profe[pid]} tiene {h} horas en sala asignadas (incluyendo electivos), superando su tope contractual de {tope_sala_profe[pid]} horas en sala."
-            )
         bloqueados = sum(
             1 for (p, _, b) in indisponibilidades if p == pid and b in bloques_set
         )
@@ -404,13 +397,22 @@ def generar_horario_ortools(
                     <= 1
                 )
 
-    # 3. Cero topes por profesor, tope máximo diario y turno de almuerzo garantizado (si hay almuerzos diferenciados)
+    # 3. Cero topes por profesor, tope máximo diario y al menos 1 bloque libre para almuerzo al día
     alm_dif = bool(info_jornada.get("almuerzo_diferenciado"))
     b_alm_b = info_jornada.get("bloque_almuerzo_basica")
     b_alm_m = info_jornada.get("bloque_almuerzo_media")
-    garantizar_almuerzo_docente = (
-        alm_dif and b_alm_b in bloques and b_alm_m in bloques and b_alm_b != b_alm_m
+    tiene_pausa_almuerzo_fija = any(
+        it.get("tipo") == "almuerzo" for it in info_jornada.get("jornada", [])
     )
+    ventana_almuerzo: List[int] = []
+    if alm_dif and b_alm_b in bloques and b_alm_m in bloques and b_alm_b != b_alm_m:
+        ventana_almuerzo = [b_alm_b, b_alm_m]
+    elif not tiene_pausa_almuerzo_fija and len(bloques) >= 2:
+        cand_alm = [b for b in (7, 8) if b in bloques]
+        if len(cand_alm) < 2:
+            mitad = len(bloques) // 2
+            cand_alm = bloques[max(0, mitad - 1) : mitad + 1]
+        ventana_almuerzo = cand_alm
 
     for prof_id in todos_profes_ids:
         lista_cargas = cargas_por_profesor[prof_id]
@@ -427,14 +429,14 @@ def generar_horario_ortools(
                 + sum(y[(el["id"], d, b)] for el in lista_el for b in bloques)
                 <= max_horas_profesor[prof_id]
             )
-            if garantizar_almuerzo_docente:
-                ocup_b = sum(x[(c["id"], d, b_alm_b)] for c in lista_cargas) + sum(
-                    y[(el["id"], d, b_alm_b)] for el in lista_el
+            if len(ventana_almuerzo) >= 2:
+                ocup_ventana = sum(
+                    x[(c["id"], d, ba)] for c in lista_cargas for ba in ventana_almuerzo
+                ) + sum(
+                    y[(el["id"], d, ba)] for el in lista_el for ba in ventana_almuerzo
                 )
-                ocup_m = sum(x[(c["id"], d, b_alm_m)] for c in lista_cargas) + sum(
-                    y[(el["id"], d, b_alm_m)] for el in lista_el
-                )
-                model.Add(ocup_b + ocup_m <= 1)
+                # Al menos 1 bloque libre dentro de la ventana de almuerzo cada día
+                model.Add(ocup_ventana <= len(ventana_almuerzo) - 1)
 
     # 4. Máximo 2 bloques diarios de la misma asignatura o del mismo electivo
     for c in cargas:

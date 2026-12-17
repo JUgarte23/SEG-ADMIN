@@ -103,6 +103,7 @@ def _tabla_horario(
     bloque_almuerzo: Optional[int] = None,
     etiqueta_almuerzo: str = "Almuerzo",
     es_vista_docente: bool = False,
+    bloques_ocultos: Optional[set] = None,
 ) -> Table:
     """
     matriz_celdas[dia_idx][bloque] = (texto_celda, tipo_celda)
@@ -145,6 +146,8 @@ def _tabla_horario(
             continue
 
         b = item["numero_bloque"]
+        if bloques_ocultos and b in bloques_ocultos:
+            continue
         if bloque_almuerzo is not None and b == bloque_almuerzo:
             etq_a = escape(etiqueta_almuerzo)
             lbl_a = f"<b>{etq_a}</b><br/>Bloque {b}" + (f" · {escape(hora_txt)}" if hora_txt else "")
@@ -162,6 +165,8 @@ def _tabla_horario(
                 nota_turno = "<br/>Alm. Básica / Media"
             elif b == info_jornada.get("bloque_almuerzo_media"):
                 nota_turno = "<br/>Alm. Media / Básica"
+            elif b == info_jornada.get("bloque_solo_media"):
+                nota_turno = "<br/>Solo Media"
         lbl_b = (f"<b>Bloque {b}</b><br/>{escape(hora_txt)}" if hora_txt else f"<b>Bloque {b}</b>") + nota_turno
         fila = [Paragraph(lbl_b, styles["hora"])]
         for d_idx in range(len(DIAS_SEMANA)):
@@ -374,6 +379,8 @@ def generar_pdf_entregable(
             ciclo_c = obtener_ciclo_curso(c)
             b_alm_c = obtener_bloque_almuerzo_curso(c, info_jornada)
             etq_alm_c = "Almuerzo Media" if ciclo_c == "media" else "Almuerzo Básica"
+            b_solo_m = info_jornada.get("bloque_solo_media")
+            bloq_oc = {b_solo_m} if (ciclo_c == "basica" and b_solo_m is not None) else None
             ciclo_txt = "Enseñanza Media" if ciclo_c == "media" else "Enseñanza Básica"
             sub = f"Fundación SEG · Horario de Curso ({ciclo_txt}) · {total_h} bloques semanales · Emitido el {fecha_hoy}"
             story.extend(_encabezado_pagina(f"Horario — {c['nombre']}", sub, logo_path, ancho, styles))
@@ -381,6 +388,7 @@ def generar_pdf_entregable(
                 _tabla_horario(
                     matriz, info_jornada, ancho, styles,
                     bloque_almuerzo=b_alm_c, etiqueta_almuerzo=etq_alm_c,
+                    bloques_ocultos=bloq_oc,
                 )
             )
 
@@ -427,7 +435,7 @@ def generar_pdf_entregable(
             )
             sub = (
                 f"Fundación SEG · Horario Docente · Asignaturas: {p['especialidades'] or 'General'} · "
-                f"Cursos: {cursos_asig_txt} · Contrato: {p['horas_contrato']}h | Sala: {total_h}/{p['horas_en_sala']} | "
+                f"Cursos: {cursos_asig_txt} · Contrato: {p['horas_contrato']}h | Clases asignadas: {total_h} bloq. | "
                 f"No lectivas: {p['horas_no_lectivas']}h · Emitido el {fecha_hoy}"
             )
             story.extend(_encabezado_pagina(f"Docente — {p['nombre']}", sub, logo_path, ancho, styles))

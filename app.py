@@ -85,6 +85,10 @@ from src.replacements import (
     buscar_reemplazos_disponibles,
     construir_matriz_disponibles_reemplazos,
 )
+from src.schedule_importer import (
+    analizar_excel_horarios_docentes,
+    importar_horarios_docentes_a_db,
+)
 from src.solver import generar_horario_ortools
 
 # --- Identidad visual institucional Fundación SEG ---
@@ -611,6 +615,7 @@ def validar_conflictos_celda(
     indisp_all: list,
     ignorar_celdas: set = None,
     cursos_profesor_all: dict = None,
+    info_jornada: dict = None,
 ) -> list:
     alertas = []
     ignorar = ignorar_celdas or set()
@@ -619,7 +624,7 @@ def validar_conflictos_celda(
         if permitidos and curso_id not in permitidos:
             alertas.append("Este docente no tiene asignado este curso/ciclo en su perfil.")
     if (curso_id, dia, bloque) in set(bloqueos_cursos_all):
-        alertas.append(f"El curso tiene bloqueado el {DIAS_SEMANA[dia]} B{bloque} en su matriz.")
+        alertas.append(f"El curso tiene bloqueado el {DIAS_SEMANA[dia]} B{bloque} en su matriz (o turno de almuerzo).")
     if (profesor_id, dia, bloque) in set(indisp_all):
         alertas.append(f"El docente está marcado como no disponible el {DIAS_SEMANA[dia]} B{bloque}.")
     for h in horario:
@@ -637,6 +642,23 @@ def validar_conflictos_celda(
             if curso_id in he["curso_ids"]:
                 alertas.append(
                     f"Tope con electivo: el curso tiene '{he['electivo_nombre']}' el {DIAS_SEMANA[dia]} B{bloque}."
+                )
+    if info_jornada and info_jornada.get("almuerzo_diferenciado"):
+        b_ab = info_jornada.get("bloque_almuerzo_basica")
+        b_am = info_jornada.get("bloque_almuerzo_media")
+        if b_ab is not None and b_am is not None and b_ab != b_am and bloque in (b_ab, b_am):
+            otro_b = b_am if bloque == b_ab else b_ab
+            ocupa_otro = any(
+                h["dia"] == dia and h["bloque"] == otro_b and h["profesor_id"] == profesor_id
+                and (h["curso_id"], dia, otro_b) not in ignorar
+                for h in horario
+            ) or any(
+                he["dia"] == dia and he["bloque"] == otro_b and profesor_id in he["profesor_ids"]
+                for he in horario_electivos
+            )
+            if ocupa_otro:
+                alertas.append(
+                    f"Sin almuerzo docente: el docente ya tiene clase el {DIAS_SEMANA[dia]} en B{otro_b}; quedaría sin bloque libre para almorzar."
                 )
     return alertas
 
@@ -933,6 +955,84 @@ with tab_admin:
                     st.rerun()
             except Exception as e:
                 st.error(f"No se pudo analizar el Excel: {e}")
+
+        st.divider()
+        st.subheader("🕒 Importar Horarios de Docentes (Entrada y Salida por pestaña)")
+        st.write(
+            "Sube el Excel de **Distribución Horaria Docentes (.xlsx)** donde cada pestaña corresponde a un profesor. "
+            "SEG-Admin lee el nombre desde la pestaña y `A7` (o `FUNCIONARIO`), y el horario semanal (`A13:H17`, "
+            "usando **Columna B** como entrada y **Columna G** como salida — o **Columna C** cuando no trabaja en la tarde)."
+        )
+        archivo_horarios_doc = st.file_uploader(
+            "Selecciona el Excel de horarios de docentes (.xlsx)",
+            type=["xlsx"],
+            key="uploader_horarios_docentes",
+        )
+        if archivo_horarios_doc is not None:
+            try:
+                analisis_hd = analizar_excel_horarios_docentes(
+                    file_bytes=archivo_horarios_doc.getvalue(),
+                    info_jornada=info_jornada,
+                    profesores_db=profesores,
+                )
+                docs_hd = analisis_hd["docentes"]
+                n_match = sum(1 for d in docs_hd if d["profesor_db_id"] is not None)
+                n_sin_match = len(docs_hd) - n_match
+
+                hm1, hm2, hm3 = st.columns(3)
+                hm1.metric("Pestañas leídas", len(docs_hd))
+                hm2.metric("Coinciden con docentes actuales", n_match)
+                hm3.metric("No existen aún en SEG-Admin", n_sin_match)
+
+                with st.expander("🕒 Ver tabla de equivalencia Hora → Bloque usada", expanded=False):
+                    st.dataframe(pd.DataFrame(analisis_hd["intervalos_referencia"]), use_container_width=True, hide_index=True)
+
+                filas_hd_prev = []
+                for d in docs_hd:
+                    fila = {
+                        "Pestaña": d["hoja"],
+                        "Nombre (A7)": d["nombre_a7"],
+                        "Docente en SEG-Admin": d["profesor_db_nombre"] or "🆕 No existe aún",
+                    }
+                    for jd in d["jornada"]:
+                        d_nom = DIAS_SEMANA[jd["dia"]][:3]
+                        if jd["asiste"]:
+                            fila[d_nom] = f"{jd['entrada_str']}-{jd['salida_str']} (B{jd['bloque_llegada']}-B{jd['bloque_salida']})"
+                        else:
+                            fila[d_nom] = "No asiste"
+                    filas_hd_prev.append(fila)
+                st.dataframe(pd.DataFrame(filas_hd_prev), use_container_width=True, hide_index=True)
+
+                if analisis_hd["avisos"]:
+                    with st.expander(f"ℹ️ Notas de lectura ({len(analisis_hd['avisos'])})", expanded=False):
+                        for av_hd in analisis_hd["avisos"]:
+                            st.caption(f"• {av_hd}")
+
+                hd_c1, hd_c2, hd_c3 = st.columns([1.6, 1.8, 1.6])
+                hd_aplicar_mat = hd_c1.checkbox(
+                    "Bloquear automáticamente bloques fuera de jornada en la matriz",
+                    value=True,
+                    key="hd_aplicar_mat",
+                )
+                hd_crear_falt = hd_c2.checkbox(
+                    "Crear también docentes del Excel que aún no existan",
+                    value=(len(profesores) == 0),
+                    key="hd_crear_falt",
+                )
+                if hd_c3.button("🕒 Importar horarios docentes", type="primary", use_container_width=True):
+                    res_hd = importar_horarios_docentes_a_db(
+                        analisis=analisis_hd,
+                        info_jornada=info_jornada,
+                        aplicar_a_matriz=hd_aplicar_mat,
+                        crear_faltantes=hd_crear_falt,
+                    )
+                    st.success(
+                        f"¡Horarios importados! {res_hd['actualizados']} docente(s) actualizados "
+                        f"({res_hd['creados']} nuevos creados, {res_hd['omitidos']} omitidos)."
+                    )
+                    st.rerun()
+            except Exception as e:
+                st.error(f"No se pudo analizar el Excel de horarios docentes: {e}")
 
     # --------------------------------------------------------------------------
     # 1A. CURSOS: crear curso, matriz de bloques permitidos/bloqueados, y horas por asignatura
@@ -1380,7 +1480,7 @@ with tab_admin:
     # 1C. DOCENTES: base de datos (lectivas/no lectivas) + matriz de disponibilidad
     # --------------------------------------------------------------------------
     with sub_docentes:
-        st.subheader("Resumen de carga docente (Horas en Sala vs. No Lectivas)")
+        st.subheader("Resumen de carga docente")
         horas_asignadas_map = defaultdict(int)
         horas_electivos_prof = defaultdict(int)
         for cg in cargas:
@@ -1395,12 +1495,6 @@ with tab_admin:
             for p in profesores:
                 asig_h = horas_asignadas_map[p["id"]]
                 el_h = horas_electivos_prof[p["id"]]
-                saldo = p["horas_en_sala"] - asig_h
-                estado_txt = (
-                    "⚠️ Sobrecargado"
-                    if saldo < 0
-                    else ("✅ Completo" if saldo == 0 else f"🟢 {saldo} libres")
-                )
                 c_ids_p = cursos_profesor_all.get(p["id"], [])
                 cursos_txt_p = (
                     ", ".join(curso_id_to_nom[cid_p] for cid_p in c_ids_p if cid_p in curso_id_to_nom)
@@ -1413,10 +1507,8 @@ with tab_admin:
                         "Asignaturas que dicta": p["especialidades"],
                         "Cursos asignables": cursos_txt_p,
                         "Contrato (h)": p["horas_contrato"],
-                        "Tope sala": p["horas_en_sala"],
-                        "Asignadas": asig_h,
+                        "Asignadas (sala)": asig_h,
                         "Electivos (h)": el_h,
-                        "Estado": estado_txt,
                         "No lectivas (h)": p["horas_no_lectivas"],
                         "Máx/día": p["max_horas_dia"],
                     }
@@ -1448,12 +1540,10 @@ with tab_admin:
                     options=cursos,
                     format_func=lambda x: x["nombre"],
                 )
-                dc1, dc2 = st.columns(2)
+                dc1, dc2, dc3 = st.columns(3)
                 h_cont = dc1.number_input("Contrato (h)", 1, 44, 44)
-                h_sala = dc2.number_input("Tope sala (bloques)", 1, 44, 30)
-                dc3, dc4 = st.columns(2)
-                h_nolec = dc3.number_input("No lectivas (h)", 0, 30, 14)
-                max_h = dc4.number_input("Máx. bloques/día", 1, 10, 6)
+                h_nolec = dc2.number_input("No lectivas (h)", 0, 30, 14)
+                max_h = dc3.number_input("Máx/día", 1, 10, 6)
                 if st.form_submit_button("➕ Agregar docente", type="primary", use_container_width=True):
                     if nom_p.strip():
                         extras = [x.strip() for x in otras_asigs_p.split(",") if x.strip()]
@@ -1461,7 +1551,7 @@ with tab_admin:
                         esp_final = ", ".join(todas_esp)
                         try:
                             nuevo_pid = crear_profesor(
-                                nom_p, esp_final, int(h_cont), int(h_sala), int(h_nolec), int(max_h)
+                                nom_p, esp_final, int(h_cont), 44, int(h_nolec), int(max_h)
                             )
                             c_ids_new = _resolver_cursos_por_ciclo(ciclo_new, cursos_p_sel, cursos)
                             guardar_cursos_profesor(nuevo_pid, c_ids_new)
@@ -1506,16 +1596,15 @@ with tab_admin:
                             default=cursos_default_p,
                             format_func=lambda x: x["nombre"],
                         )
-                        ec1, ec2, ec3, ec4 = st.columns(4)
+                        ec1, ec2, ec3 = st.columns(3)
                         e_cont = ec1.number_input("Contrato (h)", 1, 44, int(p_sel["horas_contrato"]))
-                        e_sala = ec2.number_input("Tope sala", 1, 44, int(p_sel["horas_en_sala"]))
-                        e_nolec = ec3.number_input("No lectivas (h)", 0, 30, int(p_sel["horas_no_lectivas"]))
-                        e_maxd = ec4.number_input("Máx/día", 1, 10, int(p_sel["max_horas_dia"]))
+                        e_nolec = ec2.number_input("No lectivas (h)", 0, 30, int(p_sel["horas_no_lectivas"]))
+                        e_maxd = ec3.number_input("Máx/día", 1, 10, int(p_sel["max_horas_dia"]))
                         b_save, b_del = st.columns([2, 1])
                         if b_save.form_submit_button("💾 Guardar cambios", type="primary", use_container_width=True):
                             extras_e = [x.strip() for x in e_otras.split(",") if x.strip()]
                             esp_e_final = ", ".join(list(dict.fromkeys(e_asigs_sel + extras_e)))
-                            actualizar_profesor(pid, esp_e_final, int(e_cont), int(e_sala), int(e_nolec), int(e_maxd))
+                            actualizar_profesor(pid, esp_e_final, int(e_cont), int(p_sel.get("horas_en_sala", 44)), int(e_nolec), int(e_maxd))
                             c_ids_upd = _resolver_cursos_por_ciclo(e_ciclo, e_cursos_sel, cursos)
                             guardar_cursos_profesor(pid, c_ids_upd)
                             st.success("Docente actualizado.")
@@ -1948,14 +2037,14 @@ with tab_horarios:
                         alertas_sw.extend(
                             validar_conflictos_celda(
                                 cid_ed, d2, b2, h1["profesor_id"], horario_actual, horario_electivos_actual,
-                                bloqueos_cursos_efectivos, indisp_all, ignorar_sw
+                                bloqueos_cursos_efectivos, indisp_all, ignorar_sw, info_jornada=info_jornada
                             )
                         )
                     if h2:
                         alertas_sw.extend(
                             validar_conflictos_celda(
                                 cid_ed, d1, b1, h2["profesor_id"], horario_actual, horario_electivos_actual,
-                                bloqueos_cursos_efectivos, indisp_all, ignorar_sw
+                                bloqueos_cursos_efectivos, indisp_all, ignorar_sw, info_jornada=info_jornada
                             )
                         )
                     for al in alertas_sw:
@@ -1991,7 +2080,7 @@ with tab_horarios:
                         )
                         alertas_ed = validar_conflictos_celda(
                             cid_ed, de, be, prof_ed_obj["id"], horario_actual, horario_electivos_actual,
-                            bloqueos_cursos_efectivos, indisp_all, {(cid_ed, de, be)}, cursos_profesor_all
+                            bloqueos_cursos_efectivos, indisp_all, {(cid_ed, de, be)}, cursos_profesor_all, info_jornada
                         )
                         for al in alertas_ed:
                             st.warning(f"⚠️ {al}")
@@ -2168,7 +2257,7 @@ with tab_reemplazos:
                                     "Misma asignatura": "Sí" if c["misma_asignatura"] else "No",
                                     "Jornada hoy": c.get("jornada_hoy", ""),
                                     "Bloques hoy": f"{c['horas_hoy']} / {c['max_horas_dia']}",
-                                    "Sala semana": f"{c['horas_semana']} / {c['horas_en_sala']}",
+                                    "Bloques semana": c["horas_semana"],
                                 }
                                 for c in candidatos
                             ]

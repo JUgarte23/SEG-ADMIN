@@ -65,8 +65,19 @@ def buscar_reemplazos_disponibles(
     bloques_tiempos = _extraer_tiempos_bloques(info_jornada)
 
     ocupados_en_bloque = set()
+    ocupados_otro_almuerzo = set()
     horas_por_profe_ese_dia = defaultdict(int)
     horas_totales_semana = defaultdict(int)
+
+    otro_bloque_almuerzo = None
+    if info_jornada and info_jornada.get("almuerzo_diferenciado"):
+        b_ab = info_jornada.get("bloque_almuerzo_basica")
+        b_am = info_jornada.get("bloque_almuerzo_media")
+        if b_ab is not None and b_am is not None and b_ab != b_am:
+            if bloque == b_ab:
+                otro_bloque_almuerzo = b_am
+            elif bloque == b_am:
+                otro_bloque_almuerzo = b_ab
 
     for h in horario:
         pid = h["profesor_id"]
@@ -75,6 +86,8 @@ def buscar_reemplazos_disponibles(
             horas_por_profe_ese_dia[pid] += 1
             if h["bloque"] == bloque:
                 ocupados_en_bloque.add(pid)
+            elif otro_bloque_almuerzo is not None and h["bloque"] == otro_bloque_almuerzo:
+                ocupados_otro_almuerzo.add(pid)
 
     for he in (horario_electivos or []):
         for pid in he.get("profesor_ids", []):
@@ -83,6 +96,8 @@ def buscar_reemplazos_disponibles(
                 horas_por_profe_ese_dia[pid] += 1
                 if he["bloque"] == bloque:
                     ocupados_en_bloque.add(pid)
+                elif otro_bloque_almuerzo is not None and he["bloque"] == otro_bloque_almuerzo:
+                    ocupados_otro_almuerzo.add(pid)
 
     candidatos = []
     asig_obj_norm = (asignatura_objetivo or "").strip().lower()
@@ -93,6 +108,8 @@ def buscar_reemplazos_disponibles(
         if profesor_ausente_id is not None and pid == profesor_ausente_id:
             continue
         if pid in ocupados_en_bloque:
+            continue
+        if pid in ocupados_otro_almuerzo:
             continue
         if (pid, dia, bloque) in indisp_set:
             continue
