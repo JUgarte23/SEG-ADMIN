@@ -270,6 +270,7 @@ def render_matriz_disponibilidad(
     incluir_extra_docente: bool = False,
     bloque_almuerzo: int = None,
     etiqueta_almuerzo: str = "Almuerzo",
+    bloques_ocultos: set = None,
 ) -> int:
     """
     Componente reutilizable de matriz Días × Bloques (para Cursos y Docentes).
@@ -277,8 +278,9 @@ def render_matriz_disponibilidad(
     Retorna la cantidad de bloques DE CLASE habilitados.
     """
     st.caption(titulo_ayuda)
+    ocultos_set = set(bloques_ocultos or set())
     bloques_clase = info_jornada["bloques"]
-    bloques_clase_editables = [b for b in bloques_clase if b != bloque_almuerzo]
+    bloques_clase_editables = [b for b in bloques_clase if b != bloque_almuerzo and b not in ocultos_set]
     bloques_extra = info_jornada.get("bloques_extra_docente", []) if incluir_extra_docente else []
     bloques_todos = bloques_clase_editables + bloques_extra
     bloques_manana = info_jornada["bloques_manana"]
@@ -286,9 +288,10 @@ def render_matriz_disponibilidad(
     alm_dif = bool(info_jornada.get("almuerzo_diferenciado"))
     b_alm_b = info_jornada.get("bloque_almuerzo_basica")
     b_alm_m = info_jornada.get("bloque_almuerzo_media")
+    b_solo_m = info_jornada.get("bloque_solo_media")
 
     # Botones rápidos de preset
-    b_all, b_v_tarde, b_solo_m, b_none = st.columns(4)
+    b_all, b_v_tarde, b_solo_m_btn, b_none = st.columns(4)
     if b_all.button("✅ Habilitar todos", key=f"{prefix_key}_all_{entity_id}", use_container_width=True):
         on_save_callback(entity_id, [])
         st.rerun()
@@ -298,7 +301,7 @@ def render_matriz_disponibilidad(
             nuevos.add((4, b))
         on_save_callback(entity_id, sorted(nuevos))
         st.rerun()
-    if b_solo_m.button("🌅 Solo mañana", key=f"{prefix_key}_sm_{entity_id}", use_container_width=True):
+    if b_solo_m_btn.button("🌅 Solo mañana", key=f"{prefix_key}_sm_{entity_id}", use_container_width=True):
         nuevos = [(d, b) for d in range(len(DIAS_SEMANA)) for b in bloques_tarde]
         on_save_callback(entity_id, nuevos)
         st.rerun()
@@ -333,6 +336,14 @@ def render_matriz_disponibilidad(
             continue
 
         b = item["numero_bloque"]
+        if b in ocultos_set:
+            st.markdown(
+                f"<div style='background:#F3F4F6; border-left:4px solid #9CA3AF; "
+                f"padding:4px 10px; border-radius:4px; font-size:0.82rem; color:#6B7280; margin:3px 0;'>"
+                f"🏁 <strong>Bloque {b}</strong>{suf_hora} — <em>Solo Enseñanza Media (Básica ya terminó su jornada)</em></div>",
+                unsafe_allow_html=True,
+            )
+            continue
         if bloque_almuerzo is not None and b == bloque_almuerzo:
             st.markdown(
                 f"<div style='background:#FDF1E6; border-left:4px solid {SEG_NARANJO}; "
@@ -349,6 +360,8 @@ def render_matriz_disponibilidad(
                 nota_alm = " _(🍽️ Alm. Bás / Media)_"
             elif b == b_alm_m:
                 nota_alm = " _(🍽️ Alm. Med / Bás)_"
+            elif b_solo_m is not None and b == b_solo_m:
+                nota_alm = " _(Solo Media)_"
         cols = st.columns([2.2] + [1] * len(DIAS_SEMANA))
         cols[0].write(f"{turno_ico} **Bloque {b}**{suf_hora}{nota_alm}")
 
@@ -417,12 +430,15 @@ def construir_grilla_horario(
     jornada_prof: dict = None,
     bloque_almuerzo: int = None,
     etiqueta_almuerzo: str = "Almuerzo",
+    bloques_ocultos: set = None,
 ) -> pd.DataFrame:
+    ocultos_set = set(bloques_ocultos or set())
     bloques_clase = info_jornada["bloques"]
     matriz = {dia: {b: "" for b in bloques_clase} for dia in DIAS_SEMANA}
     alm_dif = bool(info_jornada.get("almuerzo_diferenciado"))
     b_alm_b = info_jornada.get("bloque_almuerzo_basica")
     b_alm_m = info_jornada.get("bloque_almuerzo_media")
+    b_solo_m = info_jornada.get("bloque_solo_media")
 
     if bloqueados_set:
         for d_idx, b in bloqueados_set:
@@ -464,6 +480,8 @@ def construir_grilla_horario(
         hora_txt = f"{hi} - {hf}" if (hi and hf) else (hi or hf)
         if item["tipo"] == "clase":
             b = item["numero_bloque"]
+            if b in ocultos_set:
+                continue
             if modo == "curso" and bloque_almuerzo is not None and b == bloque_almuerzo:
                 lbl = f"{etiqueta_almuerzo} (B{b}) · {hora_txt}" if hora_txt else f"{etiqueta_almuerzo} (B{b})"
                 fila = {"Horario": lbl}
@@ -476,6 +494,8 @@ def construir_grilla_horario(
                         suf_doc = " · Alm. Bás / Media"
                     elif b == b_alm_m:
                         suf_doc = " · Alm. Med / Bás"
+                    elif b_solo_m is not None and b == b_solo_m:
+                        suf_doc = " · Solo Media"
                 lbl = f"Bloque {b}{suf_doc} · {hora_txt}" if hora_txt else f"Bloque {b}{suf_doc}"
                 fila = {"Horario": lbl}
                 for dia_nom in DIAS_SEMANA:
@@ -584,11 +604,14 @@ def exportar_horarios_excel(
     with pd.ExcelWriter(output, engine="openpyxl") as writer:
         for c in cursos:
             bloq_c = {(d, b) for (cid, d, b) in bloqueos_cursos_all if cid == c["id"]}
+            ciclo_c = obtener_ciclo_curso(c)
             b_alm_c = obtener_bloque_almuerzo_curso(c, info_jornada)
-            etq_alm_c = "Almuerzo Media" if obtener_ciclo_curso(c) == "media" else "Almuerzo Básica"
+            etq_alm_c = "Almuerzo Media" if ciclo_c == "media" else "Almuerzo Básica"
+            b_solo_m = info_jornada.get("bloque_solo_media")
+            bloq_oc = {b_solo_m} if (ciclo_c == "basica" and b_solo_m is not None) else None
             df = construir_grilla_horario(
                 horario, info_jornada, "curso_id", c["id"], "curso", bloq_c, horario_electivos,
-                bloque_almuerzo=b_alm_c, etiqueta_almuerzo=etq_alm_c,
+                bloque_almuerzo=b_alm_c, etiqueta_almuerzo=etq_alm_c, bloques_ocultos=bloq_oc,
             )
             df.to_excel(writer, sheet_name=c["nombre"][:31], index=False)
         for p in profesores:
@@ -1079,15 +1102,17 @@ with tab_admin:
                 ciclo_actual_c = obtener_ciclo_curso(curso_sel)
                 b_alm_c = obtener_bloque_almuerzo_curso(curso_sel, info_jornada)
                 etq_alm_c = "Almuerzo Media" if ciclo_actual_c == "media" else "Almuerzo Básica"
+                b_solo_m_c = info_jornada.get("bloque_solo_media")
+                bloq_oc_c = {b_solo_m_c} if (ciclo_actual_c == "basica" and b_solo_m_c is not None) else None
                 cc_cic1, cc_cic2 = st.columns([2.6, 1.4])
                 nuevo_ciclo_c = cc_cic1.selectbox(
                     "Ciclo y turno de almuerzo del curso:",
                     options=["basica", "media"],
                     index=0 if ciclo_actual_c == "basica" else 1,
                     format_func=lambda k: (
-                        "Básica (2B · R · 2B · R · 2B · Almuerzo · 2B)"
+                        "Básica (2B · R · 2B · R · 2B · Almuerzo · 2B — 8 bloques/día)"
                         if k == "basica"
-                        else "Media (2B · R · 2B · R · 3B · Almuerzo · 1B)"
+                        else "Media (2B · R · 2B · R · 3B · Almuerzo · 2B — 9 bloques/día)"
                     ),
                     key=f"ciclo_curso_{cid}",
                 )
@@ -1107,6 +1132,7 @@ with tab_admin:
                     titulo_ayuda="Marca los bloques donde este curso SÍ tiene clases. Desmarca para bloquear (ej. salida anticipada los viernes).",
                     bloque_almuerzo=b_alm_c,
                     etiqueta_almuerzo=etq_alm_c,
+                    bloques_ocultos=bloq_oc_c,
                 )
 
                 st.divider()
@@ -1771,13 +1797,13 @@ with tab_admin:
         st.divider()
         st.subheader("🍽️ Turnos de Almuerzo Diferenciados (Básica vs. Media)")
         st.write(
-            "Cuando Básica y Media se turnan el casino en bloques distintos (**Básica: 2B · R · 2B · R · 2B · Almuerzo · 2B** "
-            "y **Media: 2B · R · 2B · R · 3B · Almuerzo · 1B**), la jornada usa **9 bloques físicos** donde el **Bloque 7** es "
-            "Almuerzo Básica / 3er bloque Media y el **Bloque 8** es Almuerzo Media / 1er bloque post-almuerzo Básica. "
-            "Además, el optimizador garantiza que **ningún docente** pierda su almuerzo (no puede tener clase en ambos bloques el mismo día)."
+            "Cuando Básica y Media se turnan el casino y Media tiene un bloque extra al cierre (**Básica: 2B · R · 2B · R · 2B · Almuerzo · 2B = 8B/día** "
+            "y **Media: 2B · R · 2B · R · 3B · Almuerzo · 2B = 9B/día**), la jornada usa **10 bloques físicos**: el **Bloque 7** es "
+            "Almuerzo Básica / 3er bloque Media, el **Bloque 8** es Almuerzo Media / 1er bloque post-almuerzo Básica, y el **Bloque 10** "
+            "es exclusivo de Media (se oculta/bloquea automáticamente en Básica). Además, todos los docentes tienen **al menos 1 bloque libre para almorzar al día**."
         )
         cfg_alm = obtener_config_almuerzos()
-        bloques_disp_alm = info_jornada["bloques"] or [1, 2, 3, 4, 5, 6, 7, 8, 9]
+        bloques_disp_alm = info_jornada["bloques"] or [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
         alm_c1, alm_c2, alm_c3, alm_c4 = st.columns([1.4, 1.1, 1.1, 1.4])
         alm_on = alm_c1.checkbox(
             "Activar turnos diferenciados",
@@ -1797,21 +1823,21 @@ with tab_admin:
                 st.success("Turnos de almuerzo guardados.")
                 st.rerun()
 
-        if st.button("⚡ Aplicar estructura 2-2-2-Alm-2 (Básica) / 2-2-3-Alm-1 (Media)", use_container_width=True):
+        if st.button("⚡ Aplicar estructura 2-2-2-Alm-2 (Básica, 8B) / 2-2-3-Alm-2 (Media, 9B)", use_container_width=True):
             aplicar_jornada_almuerzos_turnos()
-            st.success("Jornada actualizada a 9 bloques físicos (Almuerzo Básica en B7 y Almuerzo Media en B8).")
+            st.success("Jornada actualizada a 10 bloques físicos (Almuerzo Básica en B7, Almuerzo Media en B8 y B10 solo Media).")
             st.rerun()
 
         if info_jornada.get("almuerzo_diferenciado"):
+            nota_b10 = f" · **Bloque {info_jornada['bloque_solo_media']}** solo Media (9B/día = 45/sem; Básica 8B/día = 40/sem)" if info_jornada.get("bloque_solo_media") else ""
             st.success(
                 f"✅ Turnos activos: **Básica** almuerza en **Bloque {info_jornada['bloque_almuerzo_basica']}** · "
-                f"**Media** almuerza en **Bloque {info_jornada['bloque_almuerzo_media']}** · "
-                f"Cada curso tiene **8 bloques de clase al día** (40/semana) y todos los docentes tienen almuerzo asegurado."
+                f"**Media** almuerza en **Bloque {info_jornada['bloque_almuerzo_media']}**{nota_b10}."
             )
         elif cfg_alm["activo"]:
             st.warning(
                 "⚠️ Los turnos diferenciados están marcados como activos, pero tu jornada actual no tiene ambos bloques configurados. "
-                "Presiona el botón **⚡ Aplicar estructura 2-2-2-Alm-2 (Básica) / 2-2-3-Alm-1 (Media)** arriba para actualizarla en 1 clic."
+                "Presiona el botón **⚡ Aplicar estructura 2-2-2-Alm-2 (Básica, 8B) / 2-2-3-Alm-2 (Media, 9B)** arriba para actualizarla en 1 clic."
             )
 
         st.divider()
@@ -1927,12 +1953,15 @@ with tab_horarios:
                 curso_sel = st.selectbox("Selecciona un curso", list(curso_map.keys()), key="ver_curso_sel")
                 c_obj_v = curso_map[curso_sel]
                 cid = c_obj_v["id"]
+                ciclo_v = obtener_ciclo_curso(c_obj_v)
                 b_alm_v = obtener_bloque_almuerzo_curso(c_obj_v, info_jornada)
-                etq_alm_v = "Almuerzo Media" if obtener_ciclo_curso(c_obj_v) == "media" else "Almuerzo Básica"
+                etq_alm_v = "Almuerzo Media" if ciclo_v == "media" else "Almuerzo Básica"
+                b_solo_m_v = info_jornada.get("bloque_solo_media")
+                bloq_oc_v = {b_solo_m_v} if (ciclo_v == "basica" and b_solo_m_v is not None) else None
                 bloq_c = {(d, b) for (c_id, d, b) in bloqueos_cursos_all if c_id == cid}
                 df_grid = construir_grilla_horario(
                     horario_actual, info_jornada, "curso_id", cid, "curso", bloq_c, horario_electivos_actual,
-                    bloque_almuerzo=b_alm_v, etiqueta_almuerzo=etq_alm_v,
+                    bloque_almuerzo=b_alm_v, etiqueta_almuerzo=etq_alm_v, bloques_ocultos=bloq_oc_v,
                 )
                 st.dataframe(
                     estilizar_grilla_horario(df_grid),
@@ -1992,12 +2021,15 @@ with tab_horarios:
             curso_ed_nom = st.selectbox("Curso a editar:", list(curso_map_ed.keys()), key="ed_curso_sel")
             c_obj_ed = curso_map_ed[curso_ed_nom]
             cid_ed = c_obj_ed["id"]
+            ciclo_ed = obtener_ciclo_curso(c_obj_ed)
             b_alm_ed = obtener_bloque_almuerzo_curso(c_obj_ed, info_jornada)
-            etq_alm_ed = "Almuerzo Media" if obtener_ciclo_curso(c_obj_ed) == "media" else "Almuerzo Básica"
+            etq_alm_ed = "Almuerzo Media" if ciclo_ed == "media" else "Almuerzo Básica"
+            b_solo_m_ed = info_jornada.get("bloque_solo_media")
+            bloq_oc_ed = {b_solo_m_ed} if (ciclo_ed == "basica" and b_solo_m_ed is not None) else None
             bloq_c_ed = {(d, b) for (c_id, d, b) in bloqueos_cursos_all if c_id == cid_ed}
             df_ed_preview = construir_grilla_horario(
                 horario_actual, info_jornada, "curso_id", cid_ed, "curso", bloq_c_ed, horario_electivos_actual,
-                bloque_almuerzo=b_alm_ed, etiqueta_almuerzo=etq_alm_ed,
+                bloque_almuerzo=b_alm_ed, etiqueta_almuerzo=etq_alm_ed, bloques_ocultos=bloq_oc_ed,
             )
             st.dataframe(
                 estilizar_grilla_horario(df_ed_preview),

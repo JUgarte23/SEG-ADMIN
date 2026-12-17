@@ -24,8 +24,8 @@ FRANJA_LABELS = {
 }
 
 # Jornada escolar unificada por bloques físicos (soporta turnos de almuerzo Básica vs Media):
-# Básica: 2B · R · 2B · R · 2B · Almuerzo (B7) · 2B (B8-B9) = 8 bloques de clase
-# Media:  2B · R · 2B · R · 3B (B5-B7) · Almuerzo (B8) · 1B (B9) = 8 bloques de clase
+# Básica: 2B · R · 2B · R · 2B · Almuerzo (B7) · 2B (B8-B9) = 8 bloques de clase (40/sem)
+# Media:  2B · R · 2B · R · 3B (B5-B7) · Almuerzo (B8) · 2B (B9-B10) = 9 bloques de clase (45/sem)
 JORNADA_DEFAULT = [
     # (orden, tipo, numero_bloque, etiqueta, hora_inicio, hora_fin, es_manana)
     (1, "clase", 1, "Bloque 1", "", "", 1),
@@ -39,6 +39,7 @@ JORNADA_DEFAULT = [
     (9, "clase", 7, "Bloque 7", "", "", 0),
     (10, "clase", 8, "Bloque 8", "", "", 0),
     (11, "clase", 9, "Bloque 9", "", "", 0),
+    (12, "clase", 10, "Bloque 10", "", "", 0),
 ]
 
 
@@ -691,6 +692,7 @@ def obtener_info_bloques_clase() -> Dict:
         and cfg_alm["bloque_media"] in bloques
         and cfg_alm["bloque_basica"] != cfg_alm["bloque_media"]
     )
+    bloque_solo_media = max_b if (alm_activo and len(bloques) >= 10) else None
 
     return {
         "jornada": jornada,
@@ -701,6 +703,7 @@ def obtener_info_bloques_clase() -> Dict:
         "almuerzo_diferenciado": alm_activo,
         "bloque_almuerzo_basica": cfg_alm["bloque_basica"] if alm_activo else None,
         "bloque_almuerzo_media": cfg_alm["bloque_media"] if alm_activo else None,
+        "bloque_solo_media": bloque_solo_media,
         "horarios": horarios,
         "bloques_manana": bloques_manana,
         "pares_consecutivos_sin_pausa": pares_sin_pausa,
@@ -745,14 +748,19 @@ def actualizar_ciclo_curso(curso_id: int, ciclo: str) -> None:
 def obtener_bloqueos_efectivos_cursos(
     cursos: List[Dict], bloqueos_curso: List[Tuple[int, int, int]], info_jornada: Dict
 ) -> List[Tuple[int, int, int]]:
-    """Combina los bloqueos manuales del curso con su bloque de almuerzo si hay turnos diferenciados."""
+    """Combina los bloqueos manuales del curso con su bloque de almuerzo y el bloque exclusivo de Media (B10) para Básica."""
     res = set(bloqueos_curso)
     if info_jornada.get("almuerzo_diferenciado"):
+        b_solo_media = info_jornada.get("bloque_solo_media")
         for c in cursos:
+            ciclo = obtener_ciclo_curso(c)
             b_alm = obtener_bloque_almuerzo_curso(c, info_jornada)
             if b_alm is not None:
                 for d_idx in range(len(DIAS_SEMANA)):
                     res.add((c["id"], d_idx, b_alm))
+            if ciclo == "basica" and b_solo_media is not None:
+                for d_idx in range(len(DIAS_SEMANA)):
+                    res.add((c["id"], d_idx, b_solo_media))
     return sorted(res)
 
 
