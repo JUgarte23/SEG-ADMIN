@@ -404,7 +404,14 @@ def generar_horario_ortools(
                     <= 1
                 )
 
-    # 3. Cero topes por profesor y tope máximo diario en sala (regulares + electivos)
+    # 3. Cero topes por profesor, tope máximo diario y turno de almuerzo garantizado (si hay almuerzos diferenciados)
+    alm_dif = bool(info_jornada.get("almuerzo_diferenciado"))
+    b_alm_b = info_jornada.get("bloque_almuerzo_basica")
+    b_alm_m = info_jornada.get("bloque_almuerzo_media")
+    garantizar_almuerzo_docente = (
+        alm_dif and b_alm_b in bloques and b_alm_m in bloques and b_alm_b != b_alm_m
+    )
+
     for prof_id in todos_profes_ids:
         lista_cargas = cargas_por_profesor[prof_id]
         lista_el = electivos_por_profesor[prof_id]
@@ -420,6 +427,14 @@ def generar_horario_ortools(
                 + sum(y[(el["id"], d, b)] for el in lista_el for b in bloques)
                 <= max_horas_profesor[prof_id]
             )
+            if garantizar_almuerzo_docente:
+                ocup_b = sum(x[(c["id"], d, b_alm_b)] for c in lista_cargas) + sum(
+                    y[(el["id"], d, b_alm_b)] for el in lista_el
+                )
+                ocup_m = sum(x[(c["id"], d, b_alm_m)] for c in lista_cargas) + sum(
+                    y[(el["id"], d, b_alm_m)] for el in lista_el
+                )
+                model.Add(ocup_b + ocup_m <= 1)
 
     # 4. Máximo 2 bloques diarios de la misma asignatura o del mismo electivo
     for c in cargas:

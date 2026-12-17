@@ -23,7 +23,9 @@ FRANJA_LABELS = {
     "tarde": "🌇 Tarde",
 }
 
-# Jornada escolar genérica por bloques (sin horas fijas; las horas son opcionales)
+# Jornada escolar unificada por bloques físicos (soporta turnos de almuerzo Básica vs Media):
+# Básica: 2B · R · 2B · R · 2B · Almuerzo (B7) · 2B (B8-B9) = 8 bloques de clase
+# Media:  2B · R · 2B · R · 3B (B5-B7) · Almuerzo (B8) · 1B (B9) = 8 bloques de clase
 JORNADA_DEFAULT = [
     # (orden, tipo, numero_bloque, etiqueta, hora_inicio, hora_fin, es_manana)
     (1, "clase", 1, "Bloque 1", "", "", 1),
@@ -34,9 +36,9 @@ JORNADA_DEFAULT = [
     (6, "recreo", None, "Recreo 2", "", "", 1),
     (7, "clase", 5, "Bloque 5", "", "", 1),
     (8, "clase", 6, "Bloque 6", "", "", 1),
-    (9, "almuerzo", None, "Almuerzo", "", "", 0),
-    (10, "clase", 7, "Bloque 7", "", "", 0),
-    (11, "clase", 8, "Bloque 8", "", "", 0),
+    (9, "clase", 7, "Bloque 7", "", "", 0),
+    (10, "clase", 8, "Bloque 8", "", "", 0),
+    (11, "clase", 9, "Bloque 9", "", "", 0),
 ]
 
 
@@ -60,6 +62,8 @@ def _migrar_columnas_faltantes(conn: sqlite3.Connection) -> None:
     cols_cursos = {r["name"] for r in conn.execute("PRAGMA table_info(cursos)")}
     if "nivel_mineduc" not in cols_cursos:
         conn.execute("ALTER TABLE cursos ADD COLUMN nivel_mineduc TEXT NOT NULL DEFAULT ''")
+    if "ciclo" not in cols_cursos:
+        conn.execute("ALTER TABLE cursos ADD COLUMN ciclo TEXT NOT NULL DEFAULT ''")
 
     cols_asig = {r["name"] for r in conn.execute("PRAGMA table_info(asignaturas)")}
     if "preferencia_franja" not in cols_asig:
@@ -383,23 +387,32 @@ def cargar_datos_ejemplo() -> None:
         asig_ids = {r["nombre"]: r["id"] for r in conn.execute("SELECT id, nombre FROM asignaturas")}
         prof_ids = {r["nombre"]: r["id"] for r in conn.execute("SELECT id, nombre FROM profesores")}
 
-        # Ejemplo: 7° y 8° Básico salen antes los viernes (bloques 7 y 8 bloqueados)
+        # Ejemplo: 7° y 8° Básico salen antes los viernes (bloques 8 y 9 bloqueados; bloque 7 es su almuerzo)
         for c_nom in ["7° Básico A", "8° Básico A"]:
-            for b in [7, 8]:
+            for b in [8, 9]:
                 conn.execute(
                     "INSERT INTO bloqueo_curso (curso_id, dia, bloque) VALUES (?, ?, ?)",
                     (curso_ids[c_nom], 4, b),
                 )
 
-        # 3 bloques post-clases por defecto para trabajo no lectivo / salida más tarde de docentes (B9, B10, B11)
+        # Turnos de almuerzo diferenciados (Básica B7 / Media B8) y 3 bloques post-clases docentes (B10-B12)
         conn.execute(
             "INSERT OR REPLACE INTO configuracion (clave, valor) VALUES ('bloques_extra_docente', '3')"
+        )
+        conn.execute(
+            "INSERT OR REPLACE INTO configuracion (clave, valor) VALUES ('almuerzo_diferenciado', '1')"
+        )
+        conn.execute(
+            "INSERT OR REPLACE INTO configuracion (clave, valor) VALUES ('almuerzo_basica_bloque', '7')"
+        )
+        conn.execute(
+            "INSERT OR REPLACE INTO configuracion (clave, valor) VALUES ('almuerzo_media_bloque', '8')"
         )
 
         # Ejemplo jornada de llegada/salida por día (en bloques genéricos, incluyendo post-clases)
         for p_nom, pid in prof_ids.items():
             for d_idx in range(len(DIAS_SEMANA)):
-                b_sal = 6 if (p_nom == "Camila Rojas" and d_idx == 4) else 10
+                b_sal = 6 if (p_nom == "Camila Rojas" and d_idx == 4) else 11
                 conn.execute(
                     """
                     INSERT INTO jornada_profesor (
@@ -408,8 +421,7 @@ def cargar_datos_ejemplo() -> None:
                     """,
                     (pid, d_idx, b_sal),
                 )
-                # Bloquear bloques posteriores a la salida (ej. B11)
-                for b_extra in range(b_sal + 1, 12):
+                for b_extra in range(b_sal + 1, 13):
                     conn.execute(
                         "INSERT OR IGNORE INTO indisponibilidad_profesor (profesor_id, dia, bloque) VALUES (?, ?, ?)",
                         (pid, d_idx, b_extra),
@@ -597,6 +609,56 @@ def guardar_bloques_extra_docente(cantidad: int) -> None:
         )
 
 
+def obtener_config_almuerzos() -> Dict:
+    """Devuelve la configuración de turnos de almuerzo diferenciados Básica vs Media."""
+    with get_connection() as conn:
+        rows = conn.execute(
+            "SELECT clave, valor FROM configuracion WHERE clave IN ('almuerzo_diferenciado', 'almuerzo_basica_bloque', 'almuerzo_media_bloque')"
+        ).fetchall()
+    kv = {r["clave"]: r["valor"] for r in rows}
+    activo = kv.get("almuerzo_diferenciado", "1") == "1"
+    try:
+        b_bas = int(kv.get("almuerzo_basica_bloque", "7"))
+    except Exception:
+        b_bas = 7
+    try:
+        b_med = int(kv.get("almuerzo_media_bloque", "8"))
+    except Exception:
+        b_med = 8
+    return {"activo": activo, "bloque_basica": b_bas, "bloque_media": b_med}
+
+
+def guardar_config_almuerzos(activo: bool, bloque_basica: int, bloque_media: int) -> None:
+    with get_connection() as conn:
+        conn.execute(
+            "INSERT OR REPLACE INTO configuracion (clave, valor) VALUES ('almuerzo_diferenciado', ?)",
+            ("1" if activo else "0",),
+        )
+        conn.execute(
+            "INSERT OR REPLACE INTO configuracion (clave, valor) VALUES ('almuerzo_basica_bloque', ?)",
+            (str(int(bloque_basica)),),
+        )
+        conn.execute(
+            "INSERT OR REPLACE INTO configuracion (clave, valor) VALUES ('almuerzo_media_bloque', ?)",
+            (str(int(bloque_media)),),
+        )
+
+
+def aplicar_jornada_almuerzos_turnos() -> None:
+    """Restablece la jornada a 9 bloques físicos (2-2-2-Alm-2 Básica / 2-2-3-Alm-1 Media) y activa los turnos."""
+    with get_connection() as conn:
+        conn.execute("DELETE FROM jornada_bloques")
+        for row in JORNADA_DEFAULT:
+            conn.execute(
+                """
+                INSERT INTO jornada_bloques (orden, tipo, numero_bloque, etiqueta, hora_inicio, hora_fin, es_manana)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                row,
+            )
+    guardar_config_almuerzos(True, 7, 8)
+
+
 def obtener_info_bloques_clase() -> Dict:
     jornada = listar_jornada()
     bloques = []
@@ -622,6 +684,13 @@ def obtener_info_bloques_clase() -> Dict:
     max_b = max(bloques) if bloques else 0
     bloques_extra = [max_b + i for i in range(1, n_extra + 1)]
     bloques_todos_docente = bloques + bloques_extra
+    cfg_alm = obtener_config_almuerzos()
+    alm_activo = (
+        bool(cfg_alm["activo"])
+        and cfg_alm["bloque_basica"] in bloques
+        and cfg_alm["bloque_media"] in bloques
+        and cfg_alm["bloque_basica"] != cfg_alm["bloque_media"]
+    )
 
     return {
         "jornada": jornada,
@@ -629,10 +698,62 @@ def obtener_info_bloques_clase() -> Dict:
         "bloques_extra_docente": bloques_extra,
         "bloques_todos_docente": bloques_todos_docente,
         "num_bloques_extra_docente": n_extra,
+        "almuerzo_diferenciado": alm_activo,
+        "bloque_almuerzo_basica": cfg_alm["bloque_basica"] if alm_activo else None,
+        "bloque_almuerzo_media": cfg_alm["bloque_media"] if alm_activo else None,
         "horarios": horarios,
         "bloques_manana": bloques_manana,
         "pares_consecutivos_sin_pausa": pares_sin_pausa,
     }
+
+
+def inferir_ciclo_curso(nombre: str, nivel_mineduc: str = "") -> str:
+    """Infiere 'media' o 'basica' a partir del nombre y nivel MINEDUC del curso."""
+    import re as _re
+    import unicodedata as _ud
+
+    txt = f"{nombre or ''} {nivel_mineduc or ''}".replace("°", " ").replace("º", " ")
+    txt = _ud.normalize("NFKD", txt).encode("ascii", "ignore").decode("ascii").lower()
+    if "medio" in txt or "media" in txt:
+        return "media"
+    nom_c = str(nombre or "").replace("°", "").replace("º", "").replace(" ", "").lower()
+    if _re.match(r"^(i{1,3}|iv)[a-z]?$", nom_c):
+        return "media"
+    return "basica"
+
+
+def obtener_ciclo_curso(curso: Dict) -> str:
+    c_exp = (curso.get("ciclo") or "").strip().lower()
+    if c_exp in ("basica", "media"):
+        return c_exp
+    return inferir_ciclo_curso(curso.get("nombre", ""), curso.get("nivel_mineduc", ""))
+
+
+def obtener_bloque_almuerzo_curso(curso: Dict, info_jornada: Dict) -> Optional[int]:
+    if not info_jornada.get("almuerzo_diferenciado"):
+        return None
+    ciclo = obtener_ciclo_curso(curso)
+    return info_jornada.get("bloque_almuerzo_media") if ciclo == "media" else info_jornada.get("bloque_almuerzo_basica")
+
+
+def actualizar_ciclo_curso(curso_id: int, ciclo: str) -> None:
+    val = ciclo if ciclo in ("basica", "media") else ""
+    with get_connection() as conn:
+        conn.execute("UPDATE cursos SET ciclo = ? WHERE id = ?", (val, curso_id))
+
+
+def obtener_bloqueos_efectivos_cursos(
+    cursos: List[Dict], bloqueos_curso: List[Tuple[int, int, int]], info_jornada: Dict
+) -> List[Tuple[int, int, int]]:
+    """Combina los bloqueos manuales del curso con su bloque de almuerzo si hay turnos diferenciados."""
+    res = set(bloqueos_curso)
+    if info_jornada.get("almuerzo_diferenciado"):
+        for c in cursos:
+            b_alm = obtener_bloque_almuerzo_curso(c, info_jornada)
+            if b_alm is not None:
+                for d_idx in range(len(DIAS_SEMANA)):
+                    res.add((c["id"], d_idx, b_alm))
+    return sorted(res)
 
 
 # --- Cursos y su matriz de bloques ---

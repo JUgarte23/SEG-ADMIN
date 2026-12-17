@@ -18,7 +18,7 @@ from reportlab.platypus import (
     TableStyle,
 )
 
-from src.database import DIAS_SEMANA
+from src.database import DIAS_SEMANA, obtener_bloque_almuerzo_curso, obtener_ciclo_curso
 
 # Paleta oficial Fundación SEG
 C_AZUL = colors.HexColor("#074891")
@@ -100,6 +100,9 @@ def _tabla_horario(
     styles: Dict,
     es_disponibilidad: bool = False,
     incluir_extra_docente: bool = False,
+    bloque_almuerzo: Optional[int] = None,
+    etiqueta_almuerzo: str = "Almuerzo",
+    es_vista_docente: bool = False,
 ) -> Table:
     """
     matriz_celdas[dia_idx][bloque] = (texto_celda, tipo_celda)
@@ -142,7 +145,24 @@ def _tabla_horario(
             continue
 
         b = item["numero_bloque"]
-        lbl_b = f"<b>Bloque {b}</b><br/>{escape(hora_txt)}" if hora_txt else f"<b>Bloque {b}</b>"
+        if bloque_almuerzo is not None and b == bloque_almuerzo:
+            etq_a = escape(etiqueta_almuerzo)
+            lbl_a = f"<b>{etq_a}</b><br/>Bloque {b}" + (f" · {escape(hora_txt)}" if hora_txt else "")
+            fila = [Paragraph(lbl_a, styles["hora"])] + [
+                Paragraph(f"<b>{etq_a}</b>", styles["pausa"]) for _ in DIAS_SEMANA
+            ]
+            data.append(fila)
+            comandos_estilo.append(("BACKGROUND", (0, row_idx), (-1, row_idx), C_BG_ALMUERZO))
+            row_idx += 1
+            continue
+
+        nota_turno = ""
+        if es_vista_docente and info_jornada.get("almuerzo_diferenciado"):
+            if b == info_jornada.get("bloque_almuerzo_basica"):
+                nota_turno = "<br/>Alm. Básica / Media"
+            elif b == info_jornada.get("bloque_almuerzo_media"):
+                nota_turno = "<br/>Alm. Media / Básica"
+        lbl_b = (f"<b>Bloque {b}</b><br/>{escape(hora_txt)}" if hora_txt else f"<b>Bloque {b}</b>") + nota_turno
         fila = [Paragraph(lbl_b, styles["hora"])]
         for d_idx in range(len(DIAS_SEMANA)):
             txt, tipo_c = matriz_celdas.get(d_idx, {}).get(b, ("", "vacio"))
@@ -351,9 +371,18 @@ def generar_pdf_entregable(
                     )
                     total_h += 1
 
-            sub = f"Fundación SEG · Horario de Curso · {total_h} bloques semanales · Emitido el {fecha_hoy}"
+            ciclo_c = obtener_ciclo_curso(c)
+            b_alm_c = obtener_bloque_almuerzo_curso(c, info_jornada)
+            etq_alm_c = "Almuerzo Media" if ciclo_c == "media" else "Almuerzo Básica"
+            ciclo_txt = "Enseñanza Media" if ciclo_c == "media" else "Enseñanza Básica"
+            sub = f"Fundación SEG · Horario de Curso ({ciclo_txt}) · {total_h} bloques semanales · Emitido el {fecha_hoy}"
             story.extend(_encabezado_pagina(f"Horario — {c['nombre']}", sub, logo_path, ancho, styles))
-            story.append(_tabla_horario(matriz, info_jornada, ancho, styles))
+            story.append(
+                _tabla_horario(
+                    matriz, info_jornada, ancho, styles,
+                    bloque_almuerzo=b_alm_c, etiqueta_almuerzo=etq_alm_c,
+                )
+            )
 
     # 2. Horarios por Docente (con jornada de llegada y salida diaria)
     if incluir_docentes:
@@ -434,7 +463,7 @@ def generar_pdf_entregable(
                     styles["info_bar"],
                 )
             )
-            story.append(_tabla_horario(matriz, info_jornada, ancho, styles, incluir_extra_docente=True))
+            story.append(_tabla_horario(matriz, info_jornada, ancho, styles, incluir_extra_docente=True, es_vista_docente=True))
 
     # 3. Horario de Docentes Disponibles para Reemplazos
     if incluir_disponibles:
